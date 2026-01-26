@@ -1,0 +1,12 @@
+android {
+    compileSdkVersion 33
+
+    defaultConfig {
+        applicationId "com.example.flutter_application_5_new"
+        minSdkVersion 23 // ← 必要なら 23 に上げる
+        targetSdkVersion 33
+        versionCode 1
+        versionName "1.0.0"
+    }
+    ...
+}
