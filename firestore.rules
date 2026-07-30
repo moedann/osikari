@@ -1,0 +1,51 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == userId;
+      }
+
+      function hasValidName() {
+        return request.resource.data.displayName is string
+          && request.resource.data.displayName.size() >= 2
+          && request.resource.data.displayName.size() <= 20;
+      }
+
+      allow read: if isOwner();
+
+      allow create: if isOwner()
+        && request.resource.data.keys().hasOnly([
+          'displayName',
+          'isAnonymous',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.isAnonymous is bool
+        && hasValidName();
+
+      allow update: if isOwner()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['displayName', 'updatedAt'])
+        && hasValidName();
+
+      match /gameState/loginBonus {
+        allow read: if isOwner();
+
+        allow create, update: if isOwner()
+          && request.resource.data.keys().hasOnly([
+            'lastClaimedDay',
+            'streak',
+            'claimedDates',
+            'updatedAt'
+          ])
+          && request.resource.data.lastClaimedDay is string
+          && request.resource.data.streak is int
+          && request.resource.data.streak > 0
+          && request.resource.data.claimedDates is list
+          && request.resource.data.claimedDates.size() <= 365;
+      }
+    }
+  }
+}
