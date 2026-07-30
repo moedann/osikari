@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+1
+version: 1.0.0+2
 
 environment:
   sdk: ^3.7.2
@@ -38,6 +38,10 @@ dependencies:
   shared_preferences: ^2.5.3
   flutter_tts: ^3.5.0
   audioplayers: ^6.5.1
+  firebase_core: ^4.12.1
+  firebase_auth: ^6.5.6
+  google_sign_in: ^7.2.0
+  cloud_firestore: ^6.7.1
 
 dev_dependencies:
   flutter_test:
@@ -62,15 +66,61 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  fonts:
+    - family: Corporate-Logo-Bold-ver3
+      fonts:
+        - asset: assets/fonts/Corporate-Logo-Bold-ver3.otf
+          weight: 700
+
   # App assets
   assets:
+    - assets/icon.png
     - assets/images/characters/yorugumo_sora.png
     - assets/images/characters/kotonoha_koto.png
     - assets/images/characters/hien.png
     - assets/images/characters/hisyo.png
+    - "assets/characters/秘書１/立ち絵/「推しかり」内立ち絵清書1(原寸)_20260510.png"
+    - "assets/characters/秘書１/立ち絵/あいこん.png"
     - assets/images/characters/hibiki.png
+    - "assets/images/characters/amno yura/amno yur No3.png"
+    - "assets/images/characters/amno yura/amno yur アイコン.png"
     - assets/images/characters/osihaikei.png
+    - assets/images/characters/syosinnsya.png
+    - assets/images/background/osikari_haikei_Lv1.png
+    - assets/images/background/osikari_haikei_Lv2.png
+    - assets/images/background/osikari_haikei_Lv3.png
+    - assets/images/background/osikari_haikei_Lv4.png
+    - assets/images/background/button/homebutton.png
+    - assets/images/background/button/limitbutton.png
+    - assets/images/background/button/gachabutton.png
+    - assets/images/background/button/shopbutton.png
+    - assets/images/background/button/missionbutton.png
+    - assets/images/background/button/charabutton.png
+    - assets/images/button/
+    - "assets/images/button/button v1/ホームボタン.png"
+    - "assets/images/button/button v1/キャラ設定ボタン.png"
+    - "assets/images/button/button v1/時間設定ボタン.png"
+    - "assets/images/button/button v1/設定ボタン.png"
     - assets/audio/hien_over_limit.wav
+    - "assets/audio/ひえんほめ.wav"
+    - "assets/audio/ひえんしかり.wav"
+    - "assets/audio/アトリエと電脳世界.mp3"
+    - "assets/audio/決定ボタンを押す42.mp3"
+    - "assets/audio/決定ボタンを押す46.mp3"
+    - "assets/audio/amno yura/amnoホーム画面.wav"
+    - "assets/audio/推しかり！起動ボイス.wav"
+    - "assets/characters/秘書１/ボイス/ホーム1.wav"
+    - "assets/characters/秘書１/ボイス/ホーム2.wav"
+    - "assets/characters/秘書１/ボイス/ホーム3.wav"
+    - "assets/characters/秘書１/ボイス/お褒め1.wav"
+    - "assets/characters/秘書１/ボイス/お褒め2.wav"
+    - "assets/characters/秘書１/ボイス/最上級1.wav"
+    - "assets/characters/秘書１/ボイス/最上級2.wav"
+    - "assets/characters/秘書１/ボイス/軽い叱り1.wav"
+    - "assets/characters/秘書１/ボイス/軽い叱り2.wav"
+    - "assets/characters/秘書１/ボイス/叱り1.wav"
+    - "assets/characters/秘書１/ボイス/叱り2.wav"
+    - "assets/characters/秘書１/ボイス/叱り3.wav"
 
 # Configuration for flutter_launcher_icons (generates Android/iOS app icons)
 flutter_icons:

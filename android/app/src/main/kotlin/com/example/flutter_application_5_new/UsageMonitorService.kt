@@ -1,4 +1,28 @@
-package com.example.flutter_application_5_new
+// ============================================================
+// UsageMonitorService.kt（UsageMonitorWorker クラスを含む）
+// 【役割】各アプリの使用時間を定期的に集計し、制限を超えたら通知する
+//
+// 【仕組み】
+//   Android WorkManager によって定期的に実行される CoroutineWorker。
+//   UsageStatsManager（Android の使用統計API）を使って
+//   YouTube・Instagram・Twitter・TikTok・カスタムアプリの
+//   使用時間をミリ秒単位で計算する。
+//
+// 【使用時間の計算方法】
+//   優先: イベントベース（FOREGROUND/BACKGROUND イベントの差分）
+//   フォールバック: 集計統計（queryUsageStats）
+//
+// 【論理日付】
+//   「1日の始まり」はユーザーが設定したリセット時刻（例: 午前4時）。
+//   深夜0時ではなく、その時刻を1日の境界として扱う。
+//
+// 【SharedPreferences の構造】
+//   - "app_preferences": このWorker用の設定
+//   - "FlutterSharedPreferences": Flutter側と共有する設定（"flutter."プレフィックス）
+//   Flutter からは "flutter.limit_youtube" のようなキーで読み書きされる。
+// ============================================================
+
+package com.hien.osikari
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,22 +40,104 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import java.util.*
 
+// WorkManager によって定期実行されるバックグラウンドワーカー
+// CoroutineWorker = Kotlin コルーチン（非同期処理）に対応したWorker
 class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
     CoroutineWorker(appContext, workerParams) {
 
-    // Default cooldown window (minutes) to avoid spamming notifications
-    private val DEFAULT_COOLDOWN_MINUTES: Int = 30
-
+    // このWorker専用の設定ファイル（通知済みフラグなどを保存）
     private val sharedPreferences: SharedPreferences =
         applicationContext.getSharedPreferences("app_preferences", Context.MODE_PRIVATE)
     // Flutter の SharedPreferences と同じファイル名にも書き込む（Flutter 側が読み取るため）
     private val flutterSharedPreferences: SharedPreferences =
         applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
 
+    // ─────────────────────────────────────────────
+    // readIntCompat()
+    // SharedPreferences から Int 値を安全に読み込む。
+    // 古いバージョンで Long や Float として保存された値にも対応する互換処理。
+    // ─────────────────────────────────────────────
+    private fun readIntCompat(prefs: SharedPreferences, key: String, defaultValue: Int): Int {
+        return try {
+            prefs.getInt(key, defaultValue)
+        } catch (_: ClassCastException) {
+            val raw = try { prefs.all[key] } catch (_: Exception) { null }
+            when (raw) {
+                is Int -> raw
+                is Long -> if (raw > Int.MAX_VALUE) Int.MAX_VALUE else raw.toInt()
+                is Float -> raw.toInt()
+                is Double -> raw.toInt()
+                is String -> raw.toIntOrNull() ?: defaultValue
+                else -> defaultValue
+            }
+        } catch (_: Exception) {
+            defaultValue
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // loadDayResetMinutesFromPrefs()
+    // 「1日のリセット時刻」を分単位で読み込む（例: 午前4時=240分）。
+    // Flutter側と Android側の両方の SharedPreferences を確認する。
+    // ─────────────────────────────────────────────
+    private fun loadDayResetMinutesFromPrefs(): Int {
+        val minuteKeys = listOf("day_reset_minutes", "flutter.day_reset_minutes")
+        for (key in minuteKeys) {
+            val flutterHas = try { flutterSharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (flutterHas) return readIntCompat(flutterSharedPreferences, key, 0).coerceIn(0, 23 * 60 + 59)
+
+            val appHas = try { sharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (appHas) return readIntCompat(sharedPreferences, key, 0).coerceIn(0, 23 * 60 + 59)
+        }
+
+        val hourKeys = listOf("day_reset_hour", "flutter.day_reset_hour")
+        for (key in hourKeys) {
+            val flutterHas = try { flutterSharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (flutterHas) return (readIntCompat(flutterSharedPreferences, key, 0).coerceIn(0, 23)) * 60
+
+            val appHas = try { sharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (appHas) return (readIntCompat(sharedPreferences, key, 0).coerceIn(0, 23)) * 60
+        }
+
+        return 0
+    }
+
+    // ─────────────────────────────────────────────
+    // resolveLogicalDayStartTime()
+    // 「今日の論理的な開始時刻（ミリ秒）」を計算する。
+    // 例: リセット時刻=午前4時 の場合、
+    //   - 午前4時以降 → 今日の午前4時
+    //   - 午前4時未満 → 昨日の午前4時
+    // ─────────────────────────────────────────────
+    private fun resolveLogicalDayStartTime(endTime: Long, resetMinutes: Int): Long {
+        val clamped = resetMinutes.coerceIn(0, 23 * 60 + 59)
+        val resetHour = clamped / 60
+        val resetMinute = clamped % 60
+
+        val calendar = Calendar.getInstance().apply {
+            timeInMillis = endTime
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            set(Calendar.HOUR_OF_DAY, resetHour)
+            set(Calendar.MINUTE, resetMinute)
+        }
+        if (endTime < calendar.timeInMillis) {
+            calendar.add(Calendar.DAY_OF_MONTH, -1)
+        }
+        return calendar.timeInMillis
+    }
+
+    private fun getLogicalDayKey(now: Long): String {
+        val resetMinutes = loadDayResetMinutesFromPrefs()
+        val boundary = resolveLogicalDayStartTime(now, resetMinutes)
+        return java.text.SimpleDateFormat("yyyyMMdd", Locale.getDefault())
+            .format(Date(boundary))
+    }
+
     override suspend fun doWork(): Result {
         Log.d("UsageMonitorWorker", "doWork() が呼び出されました") // ← ログ追加（確認用）
         // 日付が変わった場合に既通知フラグを自動でリセットする
-        val todayKey = java.text.SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date())
+        val todayKey = getLogicalDayKey(System.currentTimeMillis())
         val lastRunDay = try {
             sharedPreferences.getString("lastRunDay", "") ?: ""
         } catch (e: Exception) {
@@ -137,16 +243,14 @@ class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
             if (usage > limitMs) {
                 val lastKey = "lastNotificationTime_$appKey"
                 val lastNotified = try { sharedPreferences.getLong(lastKey, 0L) } catch (e: Exception) { 0L }
-                val cooldownMinutes = try { sharedPreferences.getInt("notifyCooldownMinutes_$appKey", DEFAULT_COOLDOWN_MINUTES) } catch (e: Exception) { DEFAULT_COOLDOWN_MINUTES }
-                val cooldownMs = cooldownMinutes * 60 * 1000L
-                val now = System.currentTimeMillis()
-                if (now - lastNotified >= cooldownMs) {
-                    Log.d("UsageMonitorWorker", "通知を送信: $appKey が制限を超過しました (クールダウン経過)")
+                val logicalDayStart = resolveLogicalDayStartTime(System.currentTimeMillis(), loadDayResetMinutesFromPrefs())
+                if (lastNotified < logicalDayStart) {
+                    Log.d("UsageMonitorWorker", "通知を送信: $appKey が制限を超過しました (本日未通知)")
                     val appName = resolveAppDisplayName(appKey)
                     sendNotification(appKey, appName, usage, limit)
-                    try { sharedPreferences.edit().putLong(lastKey, now).apply() } catch (_: Exception) {}
+                    try { sharedPreferences.edit().putLong(lastKey, System.currentTimeMillis()).apply() } catch (_: Exception) {}
                 } else {
-                    Log.d("UsageMonitorWorker", "通知スキップ: $appKey はクールダウン中 (${(cooldownMs - (now - lastNotified))/1000} 秒残り)")
+                    Log.d("UsageMonitorWorker", "通知スキップ: $appKey は本日通知済み")
                 }
             }
         }
@@ -186,14 +290,6 @@ class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
             .remove("lastRecordedUsageTime")
             .apply()
 
-        // 通知判定：閾値を超えている場合は毎回通知する（繰り返し）
-        if (youtubeUsageTime > limitMilliseconds) {
-            Log.d("UsageMonitorWorker", "通知を送信: YouTube が制限を超過しました (繰り返し通知)")
-            sendNotification("youtube", "YouTube", youtubeUsageTime, limitMinutes)
-        } else {
-            Log.d("UsageMonitorWorker", "通知条件に該当しません (no-op)")
-        }
-
         return Result.success()
     }
 
@@ -201,15 +297,8 @@ class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
         val usageStatsManager =
             applicationContext.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val endTime = System.currentTimeMillis()
-
-        // 今日の00:00 を開始時刻にする（過去24時間ではなく日単位の集計）
-        val calendar = Calendar.getInstance()
-        calendar.timeInMillis = endTime
-        calendar.set(Calendar.HOUR_OF_DAY, 0)
-        calendar.set(Calendar.MINUTE, 0)
-        calendar.set(Calendar.SECOND, 0)
-        calendar.set(Calendar.MILLISECOND, 0)
-        val startTime = calendar.timeInMillis
+        val resetMinutes = loadDayResetMinutesFromPrefs()
+        val startTime = resolveLogicalDayStartTime(endTime, resetMinutes)
 
         // まずイベントベースで計算してみる（より正確）
         try {
@@ -353,14 +442,8 @@ class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
         val usageStatsManager =
             applicationContext.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val endTime = System.currentTimeMillis()
-
-        val calendar = Calendar.getInstance()
-        calendar.timeInMillis = endTime
-        calendar.set(Calendar.HOUR_OF_DAY, 0)
-        calendar.set(Calendar.MINUTE, 0)
-        calendar.set(Calendar.SECOND, 0)
-        calendar.set(Calendar.MILLISECOND, 0)
-        val startTime = calendar.timeInMillis
+        val resetMinutes = loadDayResetMinutesFromPrefs()
+        val startTime = resolveLogicalDayStartTime(endTime, resetMinutes)
 
         // Initialize result with all app keys set to 0L
         val result = pkgs.keys.associateWith { 0L }.toMutableMap()
@@ -496,7 +579,6 @@ class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
             val prefsNames = listOf("FlutterSharedPreferences", "usage_prefs")
             for (name in prefsNames) {
                 val p = applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE)
-                // Flutter shared_preferences stores keys with a 'flutter.' prefix
                 val v1 = p.getString("flutter.selected_character", null)
                 val v2 = p.getString("selected_character", null)
                 val v = if (!v1.isNullOrEmpty()) v1 else v2
@@ -505,36 +587,9 @@ class UsageMonitorWorker(appContext: Context, workerParams: WorkerParameters) :
                     break
                 }
             }
-            // Use the saved selectedCharacter directly as display name
             notifyBody = "この通知をタップしてメッセージを聞こう"
-            largeIconResId = null
-
             val display = if (!selectedCharacter.isNullOrEmpty()) selectedCharacter else "誰か"
-            val finalTitle = "${display}からメッセージが来ているよ！"
-            notifyTitle = finalTitle
-
-            val channelId = "usage_monitor_channel"
-            val notificationManager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(channelId, "Usage Monitor", NotificationManager.IMPORTANCE_HIGH)
-                notificationManager.createNotificationChannel(channel)
-            }
-
-            val fixedBody = "この通知をタップしてメッセージを聞こう"
-            val builder = NotificationCompat.Builder(applicationContext, channelId)
-                .setContentTitle(notifyTitle)
-                .setContentText(fixedBody)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setAutoCancel(true)
-
-            if (largeIconResId != null && largeIconResId != 0) {
-                val large = BitmapFactory.decodeResource(applicationContext.resources, largeIconResId)
-                builder.setLargeIcon(large)
-            }
-
-            with(NotificationManagerCompat.from(applicationContext)) {
-                notify(appKey.hashCode(), builder.build())
-            }
+            notifyTitle = "${display}からメッセージが来ているよ！"
         } catch (e: Exception) {
             Log.e("UsageMonitorWorker", "sendNotification log prep failed: $e")
         }
