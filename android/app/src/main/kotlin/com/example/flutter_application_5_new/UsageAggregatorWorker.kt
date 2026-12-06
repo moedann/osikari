@@ -1,9 +1,35 @@
-package com.example.flutter_application_5_new
+// ============================================================
+// UsageAggregatorWorker.kt（UsageMonitorForegroundService クラスを含む）
+// 【役割】アプリ使用時間を「1分ごとに」バックグラウンドで監視する常駐サービス
+//
+// 【仕組み】
+//   Android のフォアグラウンドサービスとして動作する。
+//   フォアグラウンドサービス = ステータスバーに通知を表示しながら
+//   バックグラウンドで継続して動くサービス。
+//   60秒ごとに使用時間を集計し、制限を超えたら警告を出す。
+//
+// 【UsageMonitorService.kt との違い】
+//   UsageMonitorService.kt → WorkManager で定期実行（省電力だが遅延あり）
+//   UsageAggregatorWorker.kt → フォアグラウンドサービスで常時実行（より正確）
+//   両方が動いているが、主にこちらが実際の監視を担う。
+//
+// 【主要な監視対象アプリ】
+//   - YouTube, Instagram, Twitter(X), TikTok
+//   - カスタムアプリ（ユーザーが設定画面で追加したもの）
+//
+// 【制限超過時の動作】
+//   - Android通知を送信
+//   - OverlayService を起動してオーバーレイ警告を表示
+//   - Flutter側（Dart）に showWarningOverlay メッセージを送信
+// ============================================================
+
+package com.hien.osikari
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.ActivityManager
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
@@ -17,13 +43,118 @@ import androidx.core.app.NotificationCompat
 import android.graphics.BitmapFactory
 import androidx.core.app.NotificationManagerCompat
 
+// フォアグラウンドサービス = 通知バーに表示しながらバックグラウンドで動くサービス
 class UsageMonitorForegroundService : Service() {
+    // 60秒ごとに使用時間をチェックするための Handler
     private val handler = Handler(Looper.getMainLooper())
-    private val intervalMs: Long = 60_000L // 1 minute
+    private val intervalMs: Long = 60_000L // チェック間隔: 1分（60000ミリ秒）
+    // このサービス専用の設定保存場所
     private lateinit var sharedPreferences: SharedPreferences
+    // Flutter側と共有する設定保存場所（"flutter." プレフィックスで保存される）
     private lateinit var flutterSharedPreferences: SharedPreferences
-    // Default cooldown window (minutes) to avoid spamming notifications
-    private val DEFAULT_COOLDOWN_MINUTES: Int = 30
+
+    // 型の不一致（ClassCastException）に対応した安全なInt読み込み
+    private fun readIntCompat(prefs: SharedPreferences, key: String, defaultValue: Int): Int {
+        return try {
+            prefs.getInt(key, defaultValue)
+        } catch (_: ClassCastException) {
+            val raw = try { prefs.all[key] } catch (_: Exception) { null }
+            when (raw) {
+                is Int -> raw
+                is Long -> {
+                    if (raw > Int.MAX_VALUE) Int.MAX_VALUE else raw.toInt()
+                }
+                is Float -> raw.toInt()
+                is Double -> raw.toInt()
+                is String -> raw.toIntOrNull() ?: defaultValue
+                else -> defaultValue
+            }
+        } catch (_: Exception) {
+            defaultValue
+        }
+    }
+
+    private fun readBoolCompat(prefs: SharedPreferences, key: String, defaultValue: Boolean): Boolean {
+        return try {
+            prefs.getBoolean(key, defaultValue)
+        } catch (_: ClassCastException) {
+            val raw = try { prefs.all[key] } catch (_: Exception) { null }
+            when (raw) {
+                is Boolean -> raw
+                is String -> raw.equals("true", ignoreCase = true)
+                is Int -> raw != 0
+                is Long -> raw != 0L
+                else -> defaultValue
+            }
+        } catch (_: Exception) {
+            defaultValue
+        }
+    }
+
+    private fun readBoolFromAny(keys: List<String>, defaultValue: Boolean = false): Boolean {
+        for (key in keys) {
+            val flutterRaw = try { flutterSharedPreferences.all[key] } catch (_: Exception) { null }
+            if (flutterRaw != null) {
+                return readBoolCompat(flutterSharedPreferences, key, defaultValue)
+            }
+
+            val appRaw = try { sharedPreferences.all[key] } catch (_: Exception) { null }
+            if (appRaw != null) {
+                return readBoolCompat(sharedPreferences, key, defaultValue)
+            }
+        }
+        return defaultValue
+    }
+
+    private fun loadDayResetMinutesFromPrefs(): Int {
+        val minuteKeys = listOf("day_reset_minutes", "flutter.day_reset_minutes")
+        for (key in minuteKeys) {
+            val flutterHas = try { flutterSharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (flutterHas) {
+                return readIntCompat(flutterSharedPreferences, key, 0).coerceIn(0, 23 * 60 + 59)
+            }
+
+            val appHas = try { sharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (appHas) {
+                return readIntCompat(sharedPreferences, key, 0).coerceIn(0, 23 * 60 + 59)
+            }
+        }
+
+        val hourKeys = listOf("day_reset_hour", "flutter.day_reset_hour")
+        for (key in hourKeys) {
+            val flutterHas = try { flutterSharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (flutterHas) {
+                return (readIntCompat(flutterSharedPreferences, key, 0).coerceIn(0, 23)) * 60
+            }
+
+            val appHas = try { sharedPreferences.contains(key) } catch (_: Exception) { false }
+            if (appHas) {
+                return (readIntCompat(sharedPreferences, key, 0).coerceIn(0, 23)) * 60
+            }
+        }
+
+        return 0
+    }
+
+    private fun resolveLogicalDayStartTime(endTime: Long, resetMinutes: Int): Long {
+        val clamped = resetMinutes.coerceIn(0, 23 * 60 + 59)
+        val resetHour = clamped / 60
+        val resetMinute = clamped % 60
+
+        val calendar = java.util.Calendar.getInstance().apply {
+            timeInMillis = endTime
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+            set(java.util.Calendar.HOUR_OF_DAY, resetHour)
+            set(java.util.Calendar.MINUTE, resetMinute)
+        }
+
+        if (endTime < calendar.timeInMillis) {
+            calendar.add(java.util.Calendar.DAY_OF_MONTH, -1)
+        }
+
+        return calendar.timeInMillis
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -157,11 +288,11 @@ class UsageMonitorForegroundService : Service() {
             // Read per-app limit from FlutterSharedPreferences first (keys are prefixed with 'flutter.')
             // Fallback order: flutter.limit_<appKey> -> plain limit_<appKey> -> legacy limitMinutes_<appKey> -> global limitMinutes -> 60
             val limit = try {
-                val flutterLimit = try { flutterSharedPreferences.getInt("flutter.limit_$appKey", -1) } catch (_: Exception) { -1 }
-                val plainFlutterLimit = try { flutterSharedPreferences.getInt("limit_$appKey", -1) } catch (_: Exception) { -1 }
-                val appPrefsLimit = try { sharedPreferences.getInt("limit_$appKey", -1) } catch (_: Exception) { -1 }
-                val legacyLimit = try { sharedPreferences.getInt("limitMinutes_$appKey", -1) } catch (_: Exception) { -1 }
-                val globalLimit = try { sharedPreferences.getInt("limitMinutes", 60) } catch (_: Exception) { 60 }
+                val flutterLimit = readIntCompat(flutterSharedPreferences, "flutter.limit_$appKey", -1)
+                val plainFlutterLimit = readIntCompat(flutterSharedPreferences, "limit_$appKey", -1)
+                val appPrefsLimit = readIntCompat(sharedPreferences, "limit_$appKey", -1)
+                val legacyLimit = readIntCompat(sharedPreferences, "limitMinutes_$appKey", -1)
+                val globalLimit = readIntCompat(sharedPreferences, "limitMinutes", 60)
                 when {
                     flutterLimit >= 0 -> flutterLimit
                     plainFlutterLimit >= 0 -> plainFlutterLimit
@@ -173,96 +304,128 @@ class UsageMonitorForegroundService : Service() {
                 60
             }
             val limitMs = limit * 60 * 1000L
+            val appName = resolveAppDisplayName(appKey)
+            val canOverlay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                android.provider.Settings.canDrawOverlays(applicationContext)
+            } else {
+                true
+            }
+            val appInForeground = isAppInForeground()
+            // Option 2 behavior: when user is in other apps, prefer native system overlay.
+            val shouldUseSystemOverlay = canOverlay && !appInForeground
+
+            Log.d(
+                "UsageMonitorService",
+                "limit check: app=$appKey usageMs=$usage limitMin=$limit limitMs=$limitMs canOverlay=$canOverlay appInForeground=$appInForeground shouldUseSystemOverlay=$shouldUseSystemOverlay"
+            )
+
             if (usage > limitMs) {
                 val lastKey = "lastNotificationTime_$appKey"
                 val lastNotified = try { sharedPreferences.getLong(lastKey, 0L) } catch (e: Exception) { 0L }
-                val cooldownMinutes = try { sharedPreferences.getInt("notifyCooldownMinutes_$appKey", DEFAULT_COOLDOWN_MINUTES) } catch (e: Exception) { DEFAULT_COOLDOWN_MINUTES }
-                val cooldownMs = cooldownMinutes * 60 * 1000L
                 val now = System.currentTimeMillis()
-                
-                // デバッグモードをチェック
-                val debugModeEnabled = try { flutterSharedPreferences.getBoolean("flutter.debug_mode_enabled", false) } catch (e: Exception) { false }
-                
+                val logicalDayStart = resolveLogicalDayStartTime(now, loadDayResetMinutesFromPrefs())
+
                 // ハードモード（オーバーレイ）をチェック
-                val hardModeEnabled = try { flutterSharedPreferences.getBoolean("flutter.hard_mode_enabled", false) } catch (e: Exception) { false }
-                
-                // デバッグモード時も最低10秒のクールダウンを適用（無限ループ防止）
-                val minCooldownMs = 10 * 1000L // 10秒
-                val effectiveCooldownMs = if (debugModeEnabled) minCooldownMs else cooldownMs
-                
-                val shouldNotify = (now - lastNotified >= effectiveCooldownMs)
-                
+                val hardModeEnabled = readBoolFromAny(
+                    listOf(
+                        "hard_mode_enabled",
+                        "flutter.hard_mode_enabled"
+                    ),
+                    false
+                )
+
+                val shouldNotify = lastNotified < logicalDayStart
+
                 if (shouldNotify) {
-                    val appName = resolveAppDisplayName(appKey)
-                    
-                    if (hardModeEnabled) {
-                        Log.d("UsageMonitorService", "🔥 ハードモード: 警告画面を直接起動 - $appKey")
+                    Log.d(
+                        "UsageMonitorService",
+                        "overlay decision: app=$appKey canOverlay=$canOverlay appInForeground=$appInForeground shouldUseSystemOverlay=$shouldUseSystemOverlay hardMode=$hardModeEnabled"
+                    )
+
+                    if (shouldUseSystemOverlay) {
+                        Log.d("UsageMonitorService", "他アプリ表示中: システムオーバーレイを起動 - $appKey")
+                        try {
+                            launchBlockScreen(appKey, appName, usage, limit)
+                        } catch (e: Exception) {
+                            Log.w("UsageMonitorService", "オーバーレイ起動失敗。通常通知へフォールバック: $e")
+                            sendNotification(appKey, appName, usage, limit, hardModeEnabled)
+                        }
+                    } else if (hardModeEnabled) {
+                        Log.d("UsageMonitorService", "ハードモード: 警告画面を直接起動 - $appKey")
                         try {
                             launchBlockScreen(appKey, appName, usage, limit)
                         } catch (e: Exception) {
                             Log.w("UsageMonitorService", "警告画面起動失敗: $e")
+                            sendNotification(appKey, appName, usage, limit, hardModeEnabled)
                         }
                     } else {
                         // 通常モード: 通知のみ送信
                         sendNotification(appKey, appName, usage, limit, hardModeEnabled)
                     }
-                    
+
                     try { sharedPreferences.edit().putLong(lastKey, now).apply() } catch (_: Exception) {}
-                    
-                    if (debugModeEnabled) {
-                        Log.d("UsageMonitorService", "🐛 デバッグモード: 最小クールダウン(10秒)適用 - $appKey")
-                    }
                 } else {
-                    val remainingSeconds = (effectiveCooldownMs - (now - lastNotified)) / 1000
-                    Log.d("UsageMonitorService", "通知スキップ: $appKey はクールダウン中 ($remainingSeconds 秒残り)")
+                    Log.d("UsageMonitorService", "通知スキップ: $appKey は本日通知済み")
                 }
+            } else {
+                Log.d("UsageMonitorService", "limit not exceeded: app=$appKey usageMs=$usage limitMs=$limitMs")
             }
         }
     }
 
     private fun resolveAppDisplayName(appKey: String): String {
-        // Default apps mapping
         val defaultNames = mapOf(
             "youtube" to "YouTube",
             "instagram" to "Instagram",
             "twitter" to "X",
             "tiktok" to "TikTok"
         )
-        
-        // Check if it's a default app
-        if (defaultNames.containsKey(appKey)) {
-            return defaultNames[appKey]!!
-        }
-        
-        // Try to resolve as custom app from SharedPreferences
+        defaultNames[appKey]?.let { return it }
+
         try {
-            val rawValue = flutterSharedPreferences.getString("flutter.custom_apps", null)
-                ?: flutterSharedPreferences.getString("custom_apps", null)
-            
-            if (rawValue != null && rawValue.isNotEmpty()) {
-                val jsonArrayString = if (rawValue.contains("!")) {
-                    rawValue.substringAfter("!")
-                } else {
-                    rawValue
-                }
-                
-                val jsonArray = org.json.JSONArray(jsonArrayString)
-                for (i in 0 until jsonArray.length()) {
-                    val jsonObj = org.json.JSONObject(jsonArray.getString(i))
-                    val id = jsonObj.optString("id", null)
-                    val name = jsonObj.optString("name", null)
-                    
-                    if (id == appKey && name != null && name.isNotEmpty()) {
-                        Log.d("UsageMonitorService", "カスタムアプリ表示名解決: $appKey -> $name")
+            // StringSet形式で読む（Flutter shared_preferences はStringSetで保存することがある）
+            var customAppsSet: Set<String>? = null
+            try {
+                customAppsSet = flutterSharedPreferences.getStringSet("flutter.custom_apps", null)
+                    ?: flutterSharedPreferences.getStringSet("custom_apps", null)
+            } catch (_: Exception) {}
+
+            if (!customAppsSet.isNullOrEmpty()) {
+                for (jsonStr in customAppsSet) {
+                    val obj = org.json.JSONObject(jsonStr)
+                    val id = obj.optString("id", null)
+                    val name = obj.optString("name", null)
+                    if (id == appKey && !name.isNullOrEmpty()) {
+                        Log.d("UsageMonitorService", "カスタムアプリ表示名解決(StringSet): $appKey -> $name")
                         return name
+                    }
+                }
+            } else {
+                // String形式フォールバック
+                var rawValue: String? = null
+                try {
+                    rawValue = flutterSharedPreferences.getString("flutter.custom_apps", null)
+                        ?: flutterSharedPreferences.getString("custom_apps", null)
+                } catch (_: Exception) {}
+
+                if (!rawValue.isNullOrEmpty()) {
+                    val jsonArrayString = if (rawValue.contains("!")) rawValue.substringAfter("!") else rawValue
+                    val jsonArray = org.json.JSONArray(jsonArrayString)
+                    for (i in 0 until jsonArray.length()) {
+                        val obj = org.json.JSONObject(jsonArray.getString(i))
+                        val id = obj.optString("id", null)
+                        val name = obj.optString("name", null)
+                        if (id == appKey && !name.isNullOrEmpty()) {
+                            Log.d("UsageMonitorService", "カスタムアプリ表示名解決(String): $appKey -> $name")
+                            return name
+                        }
                     }
                 }
             }
         } catch (e: Exception) {
             Log.w("UsageMonitorService", "カスタムアプリ表示名解決エラー: ${e.message}")
         }
-        
-        // Fallback to appKey itself
+
         return appKey
     }
 
@@ -392,18 +555,33 @@ class UsageMonitorForegroundService : Service() {
         return result
     }
 
+    private fun isAppInForeground(): Boolean {
+        return try {
+            val prefForeground = try {
+                sharedPreferences.getBoolean("app_in_foreground", false)
+            } catch (_: Exception) {
+                false
+            }
+            if (prefForeground) return true
+
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val running = am.runningAppProcesses ?: return false
+            running.any { p ->
+                p.processName == packageName &&
+                    p.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            }
+        } catch (e: Exception) {
+            Log.w("UsageMonitorService", "isAppInForeground check failed: $e")
+            false
+        }
+    }
+
     // copy of event-based aggregation used in worker
     private fun getUsageMapForPackages(pkgs: Map<String, String>): Map<String, Long> {
         val usageStatsManager = applicationContext.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val endTime = System.currentTimeMillis()
-
-        val calendar = java.util.Calendar.getInstance()
-        calendar.timeInMillis = endTime
-        calendar.set(java.util.Calendar.HOUR_OF_DAY, 0)
-        calendar.set(java.util.Calendar.MINUTE, 0)
-        calendar.set(java.util.Calendar.SECOND, 0)
-        calendar.set(java.util.Calendar.MILLISECOND, 0)
-        val startTime = calendar.timeInMillis
+        val resetMinutes = loadDayResetMinutesFromPrefs()
+        val startTime = resolveLogicalDayStartTime(endTime, resetMinutes)
 
         val result = mutableMapOf<String, Long>()
         
@@ -527,26 +705,8 @@ class UsageMonitorForegroundService : Service() {
             val finalTitle = "${display}からメッセージが来ているよ！"
             notifyTitle = finalTitle
 
-            val channelId = "usage_monitor_channel"
-            val notificationManager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(channelId, "Usage Monitor", NotificationManager.IMPORTANCE_HIGH)
-                notificationManager.createNotificationChannel(channel)
-            }
-
-            val fixedBody = "この通知をタップしてメッセージを聞こう"
-            val builder = NotificationCompat.Builder(applicationContext, channelId)
-                .setContentTitle(notifyTitle)
-                .setContentText(fixedBody)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setAutoCancel(true)
-
-            if (largeIconResId != null && largeIconResId != 0) {
-                val large = BitmapFactory.decodeResource(applicationContext.resources, largeIconResId)
-                builder.setLargeIcon(large)
-            }
-
-            notificationManager.notify(appKey.hashCode(), builder.build())
+            // Intentionally do not post here. We post exactly one notification below,
+            // with content intent attached, to avoid non-clickable duplicates.
         } catch (e: Exception) {
             Log.e("UsageMonitorWorker", "sendNotification failed: $e")
         }
@@ -559,7 +719,7 @@ class UsageMonitorForegroundService : Service() {
         }
 
             val intent = Intent(applicationContext, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("from_notification", true)
             putExtra("currentUsageMillis", currentUsageMillis)
             putExtra("limitMinutes", limitMinutes)

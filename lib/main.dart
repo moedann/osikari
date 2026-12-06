@@ -1,256 +1,933 @@
+// ============================================================
+// main.dart
+// 【役割】アプリの起動処理・グローバル関数・主要画面の定義を担う。
+//
+// 【このファイルの構成】（約1650行 + partファイル）
+//   ① インポートとSharedPreferencesキー定数
+//   ② 7日チャレンジ設定（モデルは models/cycle_config.dart）
+//   ③ 通知関連の関数
+//      - initNotifications()      : 通知チャンネルの初期化
+//      - showNotification()       : 通知を1件送信
+//      - showOverLimitNotification(): 制限超過通知（重複防止付き）
+//   ④ キャラクター・好感度管理の関数
+//      - loadSelectedCharacterId(): 選択中キャラIDを読む
+//      - loadAffection()          : 好感度を読む
+//      - changeAffection()        : 好感度を変更する
+//      - changeAffectionForAllCharacters(): 全キャラに好感度を加算
+//   ⑤ ログインボーナス管理
+//      - claimLoginBonusIfAvailable(): 毎日ログインボーナスを付与
+//   ⑥ 1日リセット時刻管理
+//      - loadDayResetMinutes()    : リセット時刻（分）を読む
+//      - saveDayResetMinutes()    : リセット時刻を保存する
+//   ⑦ 週次好感度評価
+//      - _runDailyAffectionEvaluationIfNeeded(): 毎日の評価
+//   ⑧ 通知スケジュール
+//      - scheduleBoundaryNotification(): リセット時刻に通知をスケジュール
+//   ⑨ main() / MyApp / RootScreen
+//      - main()       : アプリのエントリーポイント
+//      - MyApp        : MaterialApp を設定する
+//      - RootScreen   : タブナビゲーション付きのルート画面
+//      - DailyResultPage: ホームタブのリザルト表示画面
+//
+// 【重要な設計方針】
+//   - SharedPreferences のキーは先頭に "k" をつけた定数で管理
+//   - Flutter と Kotlin の通信は MethodChannel / EventChannel を使用
+//   - 警告オーバーレイは集約バッファで1.5秒デバウンス後に表示
+// ============================================================
+
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui';
 import 'package:awesome_notifications/awesome_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'pages/settings_page.dart';
+import 'pages/time_settings_page.dart';
 import 'pages/youtube_warning_page.dart';
 import 'pages/result_story_page.dart';
+import 'pages/mission_page.dart';
 import 'pages/tutorial_page.dart';
+import 'settings_detail_page.dart';
+import 'app_notifiers.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'characters/hisyo1_voice_data.dart';
+import 'characters/hien_voice_data.dart';
+import 'models/cycle_config.dart';
+import 'models/daily_usage.dart';
+import 'theme/app_colors.dart';
+import 'pages/auth_gate.dart';
 
-// --- カラーパレット ---
-const Color kPrimaryColor = Color(0xFF0F172A); // deep slate
-const Color kAccentColor = Color(0xFFFF6B6B); // coral accent
-const Color kCardColor = Color(0x99FFFFFF); // 60% opacity
-const Color kTrackColor = Color(0xFFE6EEF6); // progress track
-const Color kScaffoldBg = Color(0xFFF4F6F8);
-const int kDailyResultNotificationId = 9001;
-const int kAffectionMin = 0;
-const int kAffectionMax = 100;
-const int kAffectionDefault = 50;
+export 'models/cycle_config.dart';
+export 'models/daily_usage.dart';
+export 'widgets/app_limit_card.dart';
+export 'pages/weekly_stats_page.dart';
+
+part 'pages/daily_result_page.dart';
+part 'pages/daily_home_redesign.dart';
+part 'pages/root_screen.dart';
+part 'pages/main_tabs.dart';
+part 'pages/startup_splash.dart';
+part 'pages/conversation_page.dart';
+part 'services/notification_delivery.dart';
+part 'services/notification_scheduling.dart';
+part 'services/character_affection.dart';
+part 'services/usage_data.dart';
+
+// ═══════════════════════════════════════════════
+// セクション①: 共通テーマ
+// カラーパレットは theme/app_colors.dart で管理する。
+// ═══════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════
+// セクション②: 通知ID定数
+// AwesomeNotifications で通知を管理するためのID番号
+// ═══════════════════════════════════════════════
+const int kDailyResultNotificationId = 9001; // 毎日のリザルト通知
+const int kDailyBoundaryNotificationId = 9002; // リセット時刻に送る境界通知
+
+// ═══════════════════════════════════════════════
+// セクション③: 好感度の定数
+// ═══════════════════════════════════════════════
+const int kAffectionMin = 0; // 好感度の最小値
+const int kAffectionMax = 100; // 好感度の最大値
+const int kAffectionDefault = 50; // 好感度の初期値（週次リセット後も50）
+
+// ═══════════════════════════════════════════════
+// セクション④: デフォルトのリセット時刻
+// ═══════════════════════════════════════════════
+const int kDefaultDayResetHour = 0; // デフォルト: 午前0時
+const int kDefaultDayResetMinutes = 0; // デフォルト: 0分
+
+const bool kShowInitialOverLimitSubtitleOnLaunch = false;
+
+// ═══════════════════════════════════════════════
+// セクション⑤: SharedPreferences のキー定数
+// データを保存・読み込みするときのキー文字列。
+// 変更すると過去のデータが読めなくなるので注意。
+// ═══════════════════════════════════════════════
+const String kDayResetHourKey = 'day_reset_hour'; // 旧: リセット時（時間）
+const String kDayResetMinutesKey = 'day_reset_minutes'; // 新: リセット時刻（分）
+const String kTotalScreenLimitKey = 'total_screen_limit_minutes'; // スマホ全体の制限（分）
+const String kTotalScreenAppKey = 'total_screen'; // 全体制限の appKey
+// 使用時間調整用スナップショットキー（日付変更時の補正に使用）
+const String kUsageAdjustLastNativeDateKey = 'usage_adjust_last_native_date';
+const String kUsageAdjustLastRawSnapshotKey = 'usage_adjust_last_raw_snapshot';
+const String kUsageAdjustCarryNativeDateKey = 'usage_adjust_carry_native_date';
+const String kUsageAdjustCarrySnapshotKey = 'usage_adjust_carry_snapshot';
+// 通知の連続送信を防ぐ閾値: 30分以上使用時間が増えたら次の通知を許可
 const int kNotifyUsageThresholdMs =
     30 * 60 * 1000; // 30 minutes gap required between notifications
 
-/// --- 追加: グローバル Navigator / RootScreen キー（通知から遷移するため） ---
+// ═══════════════════════════════════════════════
+// セクション⑥: 好感度の週次リセット・日次評価 用キー
+// 好感度は月曜日にリセット、毎日の評価で加算される
+// ═══════════════════════════════════════════════
+const String kAffectionWeeklyResetMondayKey =
+    'affection_weekly_reset_monday'; // 最後にリセットした月曜日
+const String kAffectionCycleResetStartKey =
+    'affection_cycle_reset_start'; // 好感度をリセット済みの7日間チャレンジ開始日時
+const String kAffectionWeeklyStreakCountKey =
+    'affection_weekly_streak_count'; // 今週の連続達成日数
+const String kAffectionWeeklyStreakWeekKey =
+    'affection_weekly_streak_week_monday'; // ストリークを記録した週
+const String kAffectionDailyEvalLastTodayKey =
+    'affection_daily_eval_last_today'; // 最後に評価した論理日付
+const String kAffectionLastDailyEvalDayKey =
+    'affection_last_daily_eval_day'; // 最後に評価した日
+const String kAffectionLastDailyPointsKey =
+    'affection_last_daily_points'; // 最後の日次加算ポイント
+
+// ═══════════════════════════════════════════════
+// セクション⑦: 7日チャレンジ（サイクル測定）の設定キー
+// ═══════════════════════════════════════════════
+const String kCycleStartDateKey = 'cycle_v1_start_date'; // サイクル開始日
+const String kCycleAppsJsonKey = 'cycle_v1_apps_json'; // 対象アプリのJSON
+const String kCycleTotalLimitMinutesKey =
+    'cycle_v1_total_limit_minutes'; // 合計制限時間
+
+// アプリに登場するキャラクターIDの一覧（追加時はここに加える）
+const List<String> kKnownCharacterIds = <String>[
+  '星響',
+  '飛燕',
+  '秘書ちゃん',
+  '天野 ゆら',
+  '秘書１',
+];
+
+// ═══════════════════════════════════════════════
+// グローバルキー: アプリのどこからでもナビゲーションや
+// 特定の Widget にアクセスするための「名前札」
+// ═══════════════════════════════════════════════
+// 通知タップ → 画面遷移のために必要（Navigator は context なしでは使えないため）
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+// RootScreen（タブナビ画面）の State にアクセスするためのキー
 final GlobalKey rootScreenKey = GlobalKey();
+// DailyResultPage の State に外部からアクセスするためのキー
+final GlobalKey<_DailyResultPageState> _dailyResultPageKey =
+    GlobalKey<_DailyResultPageState>();
 
-// 警告オーバーレイの連続表示を防ぐためのフラグとタイムスタンプ
-bool _isWarningOverlayVisible = false;
-DateTime? _lastWarningOverlayAt;
-const Duration kWarningOverlayDebounce = Duration(seconds: 5);
+// ═══════════════════════════════════════════════
+// 警告オーバーレイの重複表示防止フラグ
+// ═══════════════════════════════════════════════
+bool _isWarningOverlayVisible = false; // 現在オーバーレイが表示中か
+DateTime? _lastWarningOverlayAt; // 最後にオーバーレイを表示した時刻
+const Duration kWarningOverlayDebounce = Duration(seconds: 5); // 5秒間は再表示しない
+const Duration kTotalLimitCheckInterval = Duration(seconds: 30); // 全体制限チェック間隔
+DateTime? _lastTotalLimitCheckAt; // 最後に全体制限をチェックした時刻
 
-Future<void> initNotifications() async {
-  // Android チャネル作成
-  await AwesomeNotifications().initialize('resource://mipmap/ic_launcher', [
-    NotificationChannel(
-      channelKey: 'usage_channel',
-      channelName: 'Usage Notifications',
-      channelDescription: '使用制限通知',
-      importance: NotificationImportance.High,
-      channelShowBadge: true,
-    ),
-  ], debug: false);
+// ═══════════════════════════════════════════════
+// セクション⑧: 通知関連の関数
+// AwesomeNotifications プラグインを使って通知を管理する。
+// ═══════════════════════════════════════════════
 
-  // Set listeners using the newer Awesome Notifications API (streams replaced by static/global methods)
-  try {
-    AwesomeNotifications().setListeners(
-      onActionReceivedMethod: NotificationController.onActionReceivedMethod,
-      onNotificationCreatedMethod:
-          NotificationController.onNotificationCreatedMethod,
-      onNotificationDisplayedMethod:
-          NotificationController.onNotificationDisplayedMethod,
-      onDismissActionReceivedMethod:
-          NotificationController.onDismissActionReceivedMethod,
-    );
-  } catch (e) {
-    debugPrint('notification action handler setup error: $e');
-  }
-}
+// 通知システムを初期化する。main() から呼ばれる。
+// チャンネル = 通知の種類（Android 8.0以上は必須）
 
-Future<void> showNotification(
-  String title,
-  String body, {
-  String? payload,
-  String? imageUrl,
-}) async {
-  final Map<String, String> pl = {
-    'characterId': payload ?? 'default',
-    'route': 'story',
-  };
-  if (imageUrl != null) pl['imageUrl'] = imageUrl;
+// ═══════════════════════════════════════════════
+// セクション⑩: コイン・ログインボーナス 用キー
+// ログインボーナス = 毎日アプリを開くともらえる好感度ボーナス
+// ═══════════════════════════════════════════════
+const String kCoinsBalanceKey = 'coins_balance'; // コインの残高
+const String kLoginBonusLastClaimedDayKey =
+    'login_bonus_last_claimed_day'; // 最後にボーナスを受け取った日
+const String kLoginBonusStreakKey = 'login_bonus_streak'; // 連続ログイン日数
+const String kLoginBonusRewardsKey = 'login_bonus_rewards'; // ボーナス報酬テーブル（JSON）
+const String kLoginBonusClaimedDatesKey =
+    'login_bonus_claimed_dates'; // 受け取った日付の履歴
 
-  await AwesomeNotifications().createNotification(
-    content: NotificationContent(
-      id: DateTime.now().millisecondsSinceEpoch.remainder(100000),
-      channelKey: 'usage_channel',
-      title: title,
-      body: body,
-      // Use the plugin-supported 'icon' property and reference the mipmap resource
-      icon: 'resource://mipmap/ic_launcher',
-      payload: pl,
-      notificationLayout: NotificationLayout.Default,
-    ),
-  );
-}
+// デフォルトのログインボーナス報酬テーブル（7日分、各日 +1）。
+List<int> _defaultLoginBonusRewards() => <int>[1, 1, 1, 1, 1, 1, 1];
 
-// Show notification with usage-based condition check
-// Only sends notification if usage has increased since last notification
-Future<void> showOverLimitNotification(
-  String title,
-  String body,
-  String appKey,
-  int currentUsageMillis, {
-  String? payload,
-  String? imageUrl,
-}) async {
-  // Check if we should send the notification
-  final shouldSend = await shouldSendOverLimitNotification(
-    appKey,
-    currentUsageMillis,
-  );
-
-  if (!shouldSend) {
-    debugPrint(
-      'Skipping notification for $appKey: usage increase < 30 minutes (current: $currentUsageMillis ms)',
-    );
-    return;
-  }
-
-  // Send the notification
-  final Map<String, String> pl = {
-    'characterId': payload ?? 'default',
-    'appKey': appKey,
-    'currentUsageMillis': currentUsageMillis.toString(),
-  };
-  if (imageUrl != null) pl['imageUrl'] = imageUrl;
-
-  await AwesomeNotifications().createNotification(
-    content: NotificationContent(
-      id: DateTime.now().millisecondsSinceEpoch.remainder(100000),
-      channelKey: 'usage_channel',
-      title: title,
-      body: body,
-      icon: 'resource://mipmap/ic_launcher',
-      payload: pl,
-      notificationLayout: NotificationLayout.Default,
-    ),
-  );
-
-  // Record that we sent the notification
-  await recordNotificationSent(appKey, currentUsageMillis);
-  debugPrint(
-    'Sent over-limit notification for $appKey at $currentUsageMillis ms',
-  );
-}
-
-// Send a single aggregated over-limit notification for multiple apps
-Future<void> showAggregatedOverLimitNotification(
-  List<Map<String, dynamic>> items, {
-  String? payload,
-}) async {
-  try {
-    if (items.isEmpty) return;
-    final prefs = await SharedPreferences.getInstance();
-    // Resolve display names for up to 3 apps to show in body
-    final names = <String>[];
-    for (final it in items.take(3)) {
-      final String key = (it['appKey'] ?? '').toString();
-      final String name = await resolveAppDisplayName(key, prefs: prefs);
-      if (name.isNotEmpty) names.add(name);
-    }
-    final count = items.length;
-    final title = '複数アプリが制限を超えました';
-    String body;
-    if (names.isEmpty) {
-      body = '$count 件のアプリで上限超過';
-    } else if (count <= 3) {
-      body = names.join('・');
-    } else {
-      body = '${names.join('・')} 他${count - names.length}件';
-    }
-
-    final pl = {
-      'characterId': payload ?? 'default',
-      'route': 'story',
-      'overLimitCount': count.toString(),
-    };
-
-    await AwesomeNotifications().createNotification(
-      content: NotificationContent(
-        id: DateTime.now().millisecondsSinceEpoch.remainder(100000),
-        channelKey: 'usage_channel',
-        title: title,
-        body: body,
-        icon: 'resource://mipmap/ic_launcher',
-        payload: pl,
-        notificationLayout: NotificationLayout.Default,
-      ),
-    );
-    debugPrint('Sent aggregated over-limit notification: $body');
-  } catch (e) {
-    debugPrint('showAggregatedOverLimitNotification error: $e');
-  }
-}
-
-Future<String> loadSelectedCharacterId() async {
+// コインの残高を読み込む（現在は使用機能が限定的）。
+Future<int> loadCoinsBalance() async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('selected_character') ?? 'default';
+    return prefs.getInt(kCoinsBalanceKey) ?? 0;
   } catch (e) {
-    debugPrint('loadSelectedCharacterId error: $e');
-    return 'default';
+    debugPrint('loadCoinsBalance error: $e');
+    return 0;
   }
 }
 
-int _clampAffection(int v) => v.clamp(kAffectionMin, kAffectionMax);
-
-String getCharacterDisplayName(String characterId) {
-  switch (characterId) {
-    case '星響':
-      return '星響';
-    case '琴野葉 胡兎':
-      return '琴野葉 胡兎';
-    case '飛燕':
-      return '飛燕';
-    case '秘書ちゃん':
-      return '秘書ちゃん';
-    default:
-      return characterId;
-  }
-}
-
-Future<int> loadAffection(String characterId) async {
+// コインを delta 分増減させる（0未満にはならない）。戻り値は変化後の残高。
+Future<int> addCoins(int delta) async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getInt('affection_$characterId') ?? kAffectionDefault;
-  } catch (e) {
-    debugPrint('loadAffection error: $e');
-    return kAffectionDefault;
-  }
-}
-
-Future<int> changeAffection(String characterId, int delta) async {
-  try {
-    final prefs = await SharedPreferences.getInstance();
-    final current = prefs.getInt('affection_$characterId') ?? kAffectionDefault;
-    final next = _clampAffection(current + delta);
-    await prefs.setInt('affection_$characterId', next);
+    final current = prefs.getInt(kCoinsBalanceKey) ?? 0;
+    final next = max(0, current + delta);
+    await prefs.setInt(kCoinsBalanceKey, next);
     return next;
   } catch (e) {
-    debugPrint('changeAffection error: $e');
-    return kAffectionDefault;
+    debugPrint('addCoins error: $e');
+    return 0;
   }
 }
 
-// Get today's date string (YYYY-MM-DD)
-String _getTodayString() {
-  final now = DateTime.now();
-  return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+// "YYYY-MM-DD" 形式の文字列を DateTime に変換する。
+// SharedPreferences のキーから日付を復元する際に使用。
+DateTime _parseDateKeyLocal(String key) {
+  final parts = key.split('-');
+  if (parts.length != 3) return DateTime.now();
+  final y = int.tryParse(parts[0]) ?? DateTime.now().year;
+  final m = int.tryParse(parts[1]) ?? DateTime.now().month;
+  final d = int.tryParse(parts[2]) ?? DateTime.now().day;
+  return DateTime(y, m, d);
 }
 
-// Check if we should send an over-limit notification
-// Returns true if usage has increased since last notification or if it's a new day
+int _loginBonusRewardForStreakDay(int streakDay, List<int> rewards) {
+  // 仕様変更: ログインボーナスは常に「好感度 +1」
+  return 1;
+}
+
+Future<List<int>> loadLoginBonusRewards() async {
+  // 仕様変更: 報酬テーブルは参照しない（常に +1）
+  return _defaultLoginBonusRewards();
+}
+
+Future<void> saveLoginBonusRewards(List<int> rewards) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final cleaned = rewards.where((value) => value > 0).toList();
+    await prefs.setString(
+      kLoginBonusRewardsKey,
+      jsonEncode(cleaned.isEmpty ? _defaultLoginBonusRewards() : cleaned),
+    );
+  } catch (e) {
+    debugPrint('saveLoginBonusRewards error: $e');
+  }
+}
+
+Future<List<String>> loadLoginBonusClaimedDates() async {
+  try {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user != null) {
+      final snapshot = await _loginBonusDocument(user.uid).get();
+      final dates = snapshot.data()?['claimedDates'];
+      if (dates is List) {
+        return dates.whereType<String>().toList();
+      }
+    }
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getStringList(kLoginBonusClaimedDatesKey) ?? <String>[];
+  } catch (e) {
+    debugPrint('loadLoginBonusClaimedDates error: $e');
+    return <String>[];
+  }
+}
+
+DocumentReference<Map<String, dynamic>> _loginBonusDocument(String uid) {
+  return FirebaseFirestore.instance
+      .collection('users')
+      .doc(uid)
+      .collection('gameState')
+      .doc('loginBonus');
+}
+
+Future<({String? lastClaimedDay, int streak, List<String> claimedDates})>
+_loadLoginBonusState() async {
+  final user = FirebaseAuth.instance.currentUser;
+  if (user != null) {
+    final snapshot = await _loginBonusDocument(user.uid).get();
+    final data = snapshot.data();
+    if (data != null) {
+      return (
+        lastClaimedDay: data['lastClaimedDay'] as String?,
+        streak: (data['streak'] as num?)?.toInt() ?? 0,
+        claimedDates:
+            (data['claimedDates'] as List?)?.whereType<String>().toList() ??
+            <String>[],
+      );
+    }
+  }
+
+  // Firestoreへ移行する前の端末内データを初回状態として引き継ぐ。
+  final prefs = await SharedPreferences.getInstance();
+  return (
+    lastClaimedDay: prefs.getString(kLoginBonusLastClaimedDayKey),
+    streak: prefs.getInt(kLoginBonusStreakKey) ?? 0,
+    claimedDates: prefs.getStringList(kLoginBonusClaimedDatesKey) ?? <String>[],
+  );
+}
+
+Future<int> loadLoginBonusStreak() async {
+  try {
+    return (await _loadLoginBonusState()).streak;
+  } catch (e) {
+    debugPrint('loadLoginBonusStreak error: $e');
+    return 0;
+  }
+}
+
+// ログインボーナスをまだ受け取っていない場合のプレビュー情報。
+// null が返った場合は「今日はすでに受け取り済み」を意味する。
+class LoginBonusPreview {
+  final String todayKey; // 論理日付キー ("YYYY-MM-DD")
+  final int nextStreak; // 受け取ると何連続目になるか
+  final int rewardAffection; // 付与される好感度ポイント
+
+  const LoginBonusPreview({
+    required this.todayKey,
+    required this.nextStreak,
+    required this.rewardAffection,
+  });
+}
+
+// ログインボーナス受け取り後の結果情報。
+class LoginBonusClaimResult {
+  final String todayKey; // 論理日付キー
+  final int streak; // 受け取り後の連続日数
+  final int rewardAffection; // 付与された好感度ポイント
+  final int currentAffection; // 付与後の現在好感度
+
+  const LoginBonusClaimResult({
+    required this.todayKey,
+    required this.streak,
+    required this.rewardAffection,
+    required this.currentAffection,
+  });
+}
+
+// 今日のログインボーナス情報を読み込む。
+// まだ受け取っていない場合のみ LoginBonusPreview を返す（受け取り済みなら null）。
+Future<LoginBonusPreview?> loadLoginBonusPreview() async {
+  try {
+    if (FirebaseAuth.instance.currentUser == null) return null;
+    final state = await _loadLoginBonusState();
+    final todayKey = await _getLogicalTodayString();
+    final lastKey = state.lastClaimedDay;
+
+    if (lastKey == todayKey) {
+      return null;
+    }
+
+    final currentStreak = state.streak;
+    int nextStreak = 1;
+    if (lastKey != null && lastKey.isNotEmpty) {
+      final todayDate = _parseDateKeyLocal(todayKey);
+      final lastDate = _parseDateKeyLocal(lastKey);
+      final diffDays = todayDate.difference(lastDate).inDays;
+      nextStreak = diffDays == 1 ? (currentStreak + 1) : 1;
+    }
+
+    final rewards = await loadLoginBonusRewards();
+    final reward = _loginBonusRewardForStreakDay(nextStreak, rewards);
+    return LoginBonusPreview(
+      todayKey: todayKey,
+      nextStreak: nextStreak,
+      rewardAffection: reward,
+    );
+  } catch (e) {
+    debugPrint('loadLoginBonusPreview error: $e');
+    return null;
+  }
+}
+
+// ログインボーナスを受け取る（まだ受け取っていない場合のみ実行）。
+// 受け取り済みや取得失敗の場合は null を返す。
+Future<LoginBonusClaimResult?> claimLoginBonusIfAvailable() async {
+  try {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return null;
+
+    final todayKey = await _getLogicalTodayString();
+    final legacyState = await _loadLoginBonusState();
+    final rewards = await loadLoginBonusRewards();
+    final document = _loginBonusDocument(user.uid);
+
+    final claim = await FirebaseFirestore.instance
+        .runTransaction<({int streak, int reward})?>((transaction) async {
+          final snapshot = await transaction.get(document);
+          final data = snapshot.data();
+          final lastKey =
+              data?['lastClaimedDay'] as String? ?? legacyState.lastClaimedDay;
+          if (lastKey == todayKey) return null;
+
+          final currentStreak =
+              (data?['streak'] as num?)?.toInt() ?? legacyState.streak;
+          var nextStreak = 1;
+          if (lastKey != null && lastKey.isNotEmpty) {
+            final todayDate = _parseDateKeyLocal(todayKey);
+            final lastDate = _parseDateKeyLocal(lastKey);
+            nextStreak =
+                todayDate.difference(lastDate).inDays == 1
+                    ? currentStreak + 1
+                    : 1;
+          }
+
+          final reward = _loginBonusRewardForStreakDay(nextStreak, rewards);
+          final claimedDates =
+              (data?['claimedDates'] as List?)?.whereType<String>().toList() ??
+              List<String>.from(legacyState.claimedDates);
+          if (!claimedDates.contains(todayKey)) claimedDates.add(todayKey);
+          if (claimedDates.length > 365) {
+            claimedDates.removeRange(0, claimedDates.length - 365);
+          }
+
+          transaction.set(document, {
+            'lastClaimedDay': todayKey,
+            'streak': nextStreak,
+            'claimedDates': claimedDates,
+            'updatedAt': FieldValue.serverTimestamp(),
+          });
+          return (streak: nextStreak, reward: reward);
+        });
+
+    // 別端末が先に受け取っていた場合はトランザクションが null を返す。
+    if (claim == null) return null;
+
+    final currentAffection = await changeAffectionForAllCharacters(
+      claim.reward,
+    );
+
+    // 古い画面・デバッグ機能との互換用ローカルキャッシュ。
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(kLoginBonusLastClaimedDayKey, todayKey);
+    await prefs.setInt(kLoginBonusStreakKey, claim.streak);
+
+    return LoginBonusClaimResult(
+      todayKey: todayKey,
+      streak: claim.streak,
+      rewardAffection: claim.reward,
+      currentAffection: currentAffection,
+    );
+  } catch (e) {
+    debugPrint('claimLoginBonusIfAvailable error: $e');
+    return null;
+  }
+}
+
+// ═══════════════════════════════════════════════
+// セクション⑪: 論理日付・週リセット・日次評価
+// 「論理日」 = ユーザーが設定したリセット時刻を起点とした1日
+// ═══════════════════════════════════════════════
+
+// デイリーリセット時刻を「時」単位で読み込む（loadDayResetMinutes の上位互換）。
+Future<int> loadDayResetHour() async {
+  final minutes = await loadDayResetMinutes();
+  return (minutes ~/ 60).clamp(0, 23);
+}
+
+// デイリーリセット時刻を「時」単位で保存する（分換算してから保存）。
+Future<void> saveDayResetHour(int hour) async {
+  await saveDayResetMinutes(hour.clamp(0, 23) * 60);
+}
+
+// デイリーリセット時刻を「分」単位（0〜1439）で読み込む。
+// 旧バージョンの「時」単位キーが残っている場合は自動マイグレーションする。
+Future<int> loadDayResetMinutes() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+
+    final storedMinutes = prefs.getInt(kDayResetMinutesKey);
+    if (storedMinutes != null) {
+      return storedMinutes.clamp(0, 23 * 60 + 59);
+    }
+
+    // Backward-compat migration: old hour key -> minutes.
+    final hour = prefs.getInt(kDayResetHourKey) ?? kDefaultDayResetHour;
+    final migratedMinutes = (hour.clamp(0, 23)) * 60;
+    await prefs.setInt(kDayResetMinutesKey, migratedMinutes);
+    return migratedMinutes;
+  } catch (e) {
+    debugPrint('loadDayResetMinutes error: $e');
+    return kDefaultDayResetMinutes;
+  }
+}
+
+// デイリーリセット時刻を「分」単位で保存する。
+// 旧バージョンとの互換性のため「時」キーも同時に更新する。
+Future<void> saveDayResetMinutes(int minutes) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final clamped = minutes.clamp(0, 23 * 60 + 59);
+    await prefs.setInt(kDayResetMinutesKey, clamped);
+    // Keep legacy key updated for native/older readers.
+    await prefs.setInt(kDayResetHourKey, (clamped ~/ 60).clamp(0, 23));
+  } catch (e) {
+    debugPrint('saveDayResetMinutes error: $e');
+  }
+}
+
+// 現在の「論理今日」を "YYYY-MM-DD" 文字列で返す。
+// リセット時刻より前の時間帯は前日扱いになる（例: リセット4時→3時台は前日）。
+Future<String> _getLogicalTodayString() async {
+  final now = DateTime.now();
+  final resetMinutes = await loadDayResetMinutes();
+  final boundary = DateTime(
+    now.year,
+    now.month,
+    now.day,
+    resetMinutes ~/ 60,
+    resetMinutes % 60,
+  );
+  final logicalDay =
+      now.isBefore(boundary) ? now.subtract(const Duration(days: 1)) : now;
+  return _formatDateKey(logicalDay);
+}
+
+// その週の月曜日0時0分の DateTime を返す（週単位の処理で週境界を求める）。
+DateTime _startOfWeekMonday(DateTime dt) {
+  final date = DateTime(dt.year, dt.month, dt.day);
+  final diff = date.weekday - DateTime.monday; // 0..6
+  return date.subtract(Duration(days: diff));
+}
+
+// 週次リセットと日次評価をまとめて実行するエントリポイント。
+// アプリ起動時・復帰時に呼び出す。
+Future<void> runAffectionWeeklyResetAndDailyEvaluationIfNeeded() async {
+  await _applyCycleAffectionResetIfNeeded();
+  await _runDailyAffectionEvaluationIfNeeded();
+}
+
+// 新しい7日間チャレンジの開始時に好感度を kAffectionDefault にリセットする。
+// 同じ開始日時が保存済みなら何もしない（1チャレンジにつき1回のみ実行）。
+Future<void> _applyCycleAffectionResetIfNeeded() async {
+  try {
+    final cycle = await loadCycleConfig();
+    if (cycle == null || cycle.isExpired) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    final cycleStartKey = cycle.startDate.toIso8601String();
+
+    final lastApplied = prefs.getString(kAffectionCycleResetStartKey);
+    if (lastApplied == cycleStartKey) return;
+
+    await setAffectionForAllCharacters(kAffectionDefault);
+    await prefs.setString(kAffectionCycleResetStartKey, cycleStartKey);
+    await prefs.setString(kAffectionWeeklyStreakWeekKey, cycleStartKey);
+    await prefs.setInt(kAffectionWeeklyStreakCountKey, 0);
+  } catch (e) {
+    debugPrint('_applyCycleAffectionResetIfNeeded error: $e');
+  }
+}
+
+// ネイティブ（Android Kotlin）から「前日の合計使用時間（ミリ秒）」を取得する。
+// getWeeklyUsageHistory は [日曜, 月曜, ..., 今日] の順の配列を返すため、
+// 末尾から2番目が「前日」に相当する。
+Future<int?> _loadYesterdayTotalUsageMsFromNative() async {
+  try {
+    final dynamic raw = await platform.invokeMethod('getWeeklyUsageHistory');
+    if (raw is! List) return null;
+    final list =
+        raw
+            .map<int>(
+              (e) =>
+                  (e is int)
+                      ? e
+                      : (e is double
+                          ? e.toInt()
+                          : int.tryParse(e.toString()) ?? 0),
+            )
+            .toList();
+    if (list.length < 2) return null;
+    return list[list.length - 2];
+  } catch (e) {
+    debugPrint('_loadYesterdayTotalUsageMsFromNative error: $e');
+    return null;
+  }
+}
+
+// ネイティブから「前日のアプリ別使用時間」リストを取得する。
+// 好感度の日次評価（上位3アプリが制限を守れたか）に使用する。
+Future<List<Map<String, dynamic>>> _loadYesterdayTopAppsFromNative() async {
+  try {
+    final dynamic raw = await platform.invokeMethod('getWeeklyUsageSummary');
+    if (raw is! Map) return const [];
+    final map = Map<String, dynamic>.from(raw);
+    final days = map['days'];
+    if (days is! List || days.length < 2) return const [];
+    final dynamic y = days[days.length - 2];
+    if (y is! Map) return const [];
+    final yMap = Map<String, dynamic>.from(y);
+    final apps = yMap['apps'];
+    if (apps is! List) return const [];
+    return apps
+        .whereType<Map>()
+        .map<Map<String, dynamic>>(
+          (m) => m.map<String, dynamic>((k, v) => MapEntry(k.toString(), v)),
+        )
+        .toList();
+  } catch (e) {
+    debugPrint('_loadYesterdayTopAppsFromNative error: $e');
+    return const [];
+  }
+}
+
+// 1つでもアプリ制限（limit_*）が設定されているかを確認する。
+// 制限設定がないユーザーには「制限達成ボーナス」を加算しない。
+bool _isLimitSettingUser(SharedPreferences prefs) {
+  try {
+    return prefs.getKeys().any(
+      (k) => k.startsWith('limit_') && (prefs.getInt(k) ?? 0) > 0,
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+// パッケージ名を SharedPreferences の制限キー名（limit_*）に変換する。
+// 例: "com.google.android.youtube" → "youtube"
+// カスタムアプリはパッケージ名をそのままキーとして使用する。
+String _affectionLimitKeyForPackageName(String packageName) {
+  switch (packageName) {
+    case 'com.google.android.youtube':
+      return 'youtube';
+    case 'com.instagram.android':
+      return 'instagram';
+    case 'com.twitter.android':
+      return 'twitter';
+    case 'com.ss.android.ugc.tiktok':
+    case 'com.ss.android.ugc.trill':
+    case 'com.zhiliaoapp.musically':
+    case 'com.bytedance.android.tiktok':
+    case 'com.ss.android.tiktok':
+      return 'tiktok';
+    default:
+      // カスタムアプリは packageName をそのままキーとして扱う（id=packageName の想定）
+      return packageName;
+  }
+}
+
+// 上位3アプリが制限時間を守れたかを計算してボーナスポイントを返す（最大3点）。
+// 制限設定がないアプリはボーナス対象外。制限設定ユーザーでない場合は常に0。
+int _calcTop3AppsBonus(
+  SharedPreferences prefs,
+  List<Map<String, dynamic>> topApps,
+) {
+  if (!_isLimitSettingUser(prefs)) return 0;
+
+  int bonus = 0;
+  for (final app in topApps.take(3)) {
+    final pkg = (app['packageName'] ?? '').toString();
+    if (pkg.isEmpty) continue;
+    final usageMsRaw = app['usageMs'];
+    final usageMs =
+        (usageMsRaw is int)
+            ? usageMsRaw
+            : (usageMsRaw is double
+                ? usageMsRaw.toInt()
+                : int.tryParse(usageMsRaw?.toString() ?? '') ?? 0);
+
+    final appKey = _affectionLimitKeyForPackageName(pkg);
+    final limitMinutes = prefs.getInt('limit_$appKey');
+    if (limitMinutes == null || limitMinutes <= 0) {
+      // 個別制限が無いアプリは達成判定不可
+      continue;
+    }
+    final limitMs = limitMinutes * 60000;
+    if (usageMs <= limitMs) bonus += 1;
+  }
+  return bonus.clamp(0, 3);
+}
+
+// 7日間チャレンジ（CycleConfig）のアプリ別達成ボーナスを計算する（最大3点）。
+// cycle.apps に登録された各アプリが制限を守れたかを判定する。
+int _calcCycleAppsBonus(List<Map<String, dynamic>> topApps, CycleConfig cycle) {
+  final usageByPkg = <String, int>{};
+  for (final app in topApps) {
+    final pkg = (app['packageName'] ?? '').toString();
+    final raw = app['usageMs'];
+    final ms =
+        (raw is int)
+            ? raw
+            : (raw is double
+                ? raw.toInt()
+                : int.tryParse(raw?.toString() ?? '') ?? 0);
+    if (pkg.isNotEmpty) usageByPkg[pkg] = ms;
+  }
+  int bonus = 0;
+  for (final app in cycle.apps) {
+    final usageMs = usageByPkg[app.packageName] ?? 0;
+    final limitMs = app.limitMinutes * 60000;
+    if (limitMs > 0 && usageMs <= limitMs) bonus += 1;
+  }
+  return bonus.clamp(0, 3);
+}
+
+// 7日間チャレンジ設定を SharedPreferences から読み込む。
+// 設定が不完全またはエラーの場合は null を返す。
+Future<CycleConfig?> loadCycleConfig() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final startStr = prefs.getString(kCycleStartDateKey);
+    final appsJson = prefs.getString(kCycleAppsJsonKey);
+    final totalLimit = prefs.getInt(kCycleTotalLimitMinutesKey);
+    if (startStr == null || appsJson == null || totalLimit == null) return null;
+    final startDate = DateTime.tryParse(startStr);
+    if (startDate == null) return null;
+    final List<dynamic> raw = jsonDecode(appsJson) as List<dynamic>;
+    final apps =
+        raw
+            .whereType<Map<String, dynamic>>()
+            .map(CycleAppConfig.fromJson)
+            .toList();
+    return CycleConfig(
+      startDate: startDate,
+      totalLimitMinutes: totalLimit,
+      apps: apps,
+    );
+  } catch (e) {
+    debugPrint('loadCycleConfig error: $e');
+    return null;
+  }
+}
+
+// 7日間チャレンジ設定を SharedPreferences に保存する。
+Future<void> saveCycleConfig(CycleConfig config) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final cycleStartKey = config.startDate.toIso8601String();
+    await prefs.setString(
+      kCycleStartDateKey,
+      cycleStartKey,
+    );
+    await prefs.setInt(kCycleTotalLimitMinutesKey, config.totalLimitMinutes);
+    await prefs.setString(
+      kCycleAppsJsonKey,
+      jsonEncode(config.apps.map((a) => a.toJson()).toList()),
+    );
+
+    // 新しいチャレンジを開始した瞬間に、全キャラクターの好感度と
+    // チャレンジ内の連続達成日数を初期化する。
+    if (prefs.getString(kAffectionCycleResetStartKey) != cycleStartKey) {
+      await setAffectionForAllCharacters(kAffectionDefault);
+      await prefs.setString(kAffectionCycleResetStartKey, cycleStartKey);
+      await prefs.setString(kAffectionWeeklyStreakWeekKey, cycleStartKey);
+      await prefs.setInt(kAffectionWeeklyStreakCountKey, 0);
+    }
+  } catch (e) {
+    debugPrint('saveCycleConfig error: $e');
+  }
+}
+
+// 7日間チャレンジ設定を削除する（チャレンジ終了・キャンセル時）。
+Future<void> clearCycleConfig() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(kCycleStartDateKey);
+    await prefs.remove(kCycleAppsJsonKey);
+    await prefs.remove(kCycleTotalLimitMinutesKey);
+  } catch (e) {
+    debugPrint('clearCycleConfig error: $e');
+  }
+}
+
+// セットアップ（チュートリアル・設定）画面で表示する「よく使うアプリ」リストをネイティブから取得する。
+// days: 集計対象の日数、limit: 最大件数。
+Future<List<Map<String, dynamic>>> loadTopAppsForSetup({
+  int days = 7,
+  int limit = 5,
+}) async {
+  try {
+    final dynamic raw = await platform.invokeMethod('getTopAppsWithMeta', {
+      'days': days,
+      'limit': limit,
+    });
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map<Map<String, dynamic>>(
+          (m) => m.map<String, dynamic>((k, v) => MapEntry(k.toString(), v)),
+        )
+        .toList();
+  } catch (e) {
+    debugPrint('loadTopAppsForSetup error: $e');
+    return const [];
+  }
+}
+
+// 日次好感度評価の同時実行を防ぐロックフラグ。
+// アプリ復帰とタイマーが同時に評価を呼び出した場合の競合を防ぐ。
+bool _affectionEvalLock = false;
+
+Future<void> _runDailyAffectionEvaluationIfNeeded() async {
+  if (_affectionEvalLock) return;
+  _affectionEvalLock = true;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final todayKey = await _getLogicalTodayString();
+    final lastProcessedTodayKey = prefs.getString(
+      kAffectionDailyEvalLastTodayKey,
+    );
+    if (lastProcessedTodayKey == todayKey) return;
+
+    // 初回は「加点なし」で基準点を確定させる（既存データへ突然の加点を避ける）
+    if (lastProcessedTodayKey == null || lastProcessedTodayKey.isEmpty) {
+      await prefs.setString(kAffectionDailyEvalLastTodayKey, todayKey);
+      return;
+    }
+
+    // 前日（論理日付）を評価する
+    final evalDayDate = _parseDateKeyLocal(
+      todayKey,
+    ).subtract(const Duration(days: 1));
+
+    final cycleConfig = await loadCycleConfig();
+    final activeCycle =
+        cycleConfig != null && !cycleConfig.isExpired ? cycleConfig : null;
+
+    // チャレンジ中は、その7日間に含まれる日だけを評価する。
+    // 未設定時は従来どおり月曜始まりの週内で評価する。
+    late final String currentPeriodKey;
+    if (activeCycle != null) {
+      final cycleStart = DateTime(
+        activeCycle.startDate.year,
+        activeCycle.startDate.month,
+        activeCycle.startDate.day,
+      );
+      final cycleEnd = cycleStart.add(
+        const Duration(days: kCycleDurationDays),
+      );
+      if (evalDayDate.isBefore(cycleStart) || !evalDayDate.isBefore(cycleEnd)) {
+        await prefs.setString(kAffectionDailyEvalLastTodayKey, todayKey);
+        return;
+      }
+      currentPeriodKey = activeCycle.startDate.toIso8601String();
+    } else {
+      currentPeriodKey = _formatDateKey(_startOfWeekMonday(DateTime.now()));
+      final evalWeekKey = _formatDateKey(_startOfWeekMonday(evalDayDate));
+      if (evalWeekKey != currentPeriodKey) {
+        await prefs.setString(kAffectionDailyEvalLastTodayKey, todayKey);
+        return;
+      }
+    }
+
+    final totalLimitMinutes = prefs.getInt(kTotalScreenLimitKey) ?? 180;
+    final yesterdayTotalUsageMs = await _loadYesterdayTotalUsageMsFromNative();
+    if (yesterdayTotalUsageMs == null) {
+      // 取得できない環境では評価しない（重複防止キーも更新しない）
+      return;
+    }
+
+    final totalKept = yesterdayTotalUsageMs <= totalLimitMinutes * 60000;
+
+    // 連続達成（週内）
+    final storedWeekKey = prefs.getString(kAffectionWeeklyStreakWeekKey);
+    int streak = prefs.getInt(kAffectionWeeklyStreakCountKey) ?? 0;
+    if (storedWeekKey != currentPeriodKey) {
+      streak = 0;
+      await prefs.setString(kAffectionWeeklyStreakWeekKey, currentPeriodKey);
+    }
+
+    if (totalKept) {
+      streak = min(7, streak + 1);
+    } else {
+      streak = 0;
+    }
+    await prefs.setInt(kAffectionWeeklyStreakCountKey, streak);
+
+    final base = totalKept ? 7 : 0;
+    final additional = totalKept ? (streak - 1).clamp(0, 6) : 0;
+
+    // 上位3アプリ達成（サイクル設定または個別制限設定ユーザー向け）
+    final topApps = await _loadYesterdayTopAppsFromNative();
+    int appBonus;
+    if (activeCycle != null) {
+      appBonus = _calcCycleAppsBonus(topApps, activeCycle);
+    } else {
+      if (cycleConfig != null) await clearCycleConfig();
+      appBonus = _calcTop3AppsBonus(prefs, topApps);
+    }
+
+    final points = (base + additional + appBonus).clamp(0, 16);
+
+    await changeAffectionForAllCharacters(points);
+    await prefs.setString(
+      kAffectionLastDailyEvalDayKey,
+      _formatDateKey(evalDayDate),
+    );
+    await prefs.setInt(kAffectionLastDailyPointsKey, points);
+    await prefs.setString(kAffectionDailyEvalLastTodayKey, todayKey);
+  } catch (e) {
+    debugPrint('_runDailyAffectionEvaluationIfNeeded error: $e');
+  } finally {
+    _affectionEvalLock = false;
+  }
+}
+
+// ═══════════════════════════════════════════════
+// セクション⑫: 通知スケジュール・通知ルーティング
+// OS通知（AwesomeNotifications）と過剰使用通知の管理
+// ═══════════════════════════════════════════════
+
+// 制限超過通知を送るべきかを判定する。
+// リリース版: 同一アプリに対し1日1回のみ通知（重複防止）。
+// デバッグ版: 30分ごとに再通知（テスト用）。
 Future<bool> shouldSendOverLimitNotification(
   String appKey,
   int currentUsageMillis,
 ) async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final today = _getTodayString();
+    final today = await _getLogicalTodayString();
     final lastNotificationDate = prefs.getString(
       'last_notification_date_$appKey',
     );
@@ -258,6 +935,11 @@ Future<bool> shouldSendOverLimitNotification(
     // If it's a new day, reset and allow notification
     if (lastNotificationDate != today) {
       return true;
+    }
+
+    // Non-debug mode: already notified once today for this app.
+    if (!kDebugMode) {
+      return false;
     }
 
     // Check if usage has increased since last notification
@@ -276,14 +958,14 @@ Future<bool> shouldSendOverLimitNotification(
   }
 }
 
-// Record that a notification was sent for an app
+// 通知送信済みを記録する（日付 + 使用時間を保存して重複通知を防ぐ）。
 Future<void> recordNotificationSent(
   String appKey,
   int currentUsageMillis,
 ) async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final today = _getTodayString();
+    final today = await _getLogicalTodayString();
     await prefs.setString('last_notification_date_$appKey', today);
     await prefs.setInt('last_notification_usage_$appKey', currentUsageMillis);
     debugPrint(
@@ -295,38 +977,59 @@ Future<void> recordNotificationSent(
 }
 
 // Calculate affection delta based on daily usage
-int _calcAffectionDelta(List<DailyUsageEntry> entries) {
-  if (entries.isEmpty) return 0;
-  final totalLimitMs = entries.fold<int>(
-    0,
-    (p, e) => p + (e.limitMinutes * 60000),
-  );
-  if (totalLimitMs == 0) return 0;
-  final totalUsageMs = entries.fold<int>(0, (p, e) => p + e.usageMs);
-  final overCount =
-      entries.where((e) => e.usageMs > e.limitMinutes * 60000).length;
-  final usageRatio = totalUsageMs / totalLimitMs;
+/// 好感度の変動を計算する
+/// デフォルト：50%
+/// - アプリの約束を守れたら：+5%
+/// - アプリの約束を守れなかったら：-3%
+/// - スマホ全体の使用時間の約束を守れたら：+8%
+int _calcAffectionDelta(
+  List<DailyUsageEntry> entries,
+  int totalScreenLimitMinutes,
+) {
+  int delta = 0;
 
-  if (overCount == 0 && usageRatio <= 0.7) return 3; // しっかり守れた
-  if (overCount <= 1 && usageRatio <= 1.0) return 1; // ほぼ守れた
-  if (overCount >= 2 || usageRatio > 1.2) return -3; // だいぶオーバー
-  return -1; // すこしオーバー
+  if (entries.isEmpty) {
+    // エントリがない場合、全体の約束を守れたと判定
+    return 8;
+  }
+
+  // 各アプリごとに約束を守れたかチェック
+  for (final entry in entries) {
+    final limitMs = entry.limitMinutes * 60000;
+    if (entry.usageMs <= limitMs) {
+      delta += 5; // アプリの約束を守れた
+    } else {
+      delta -= 3; // アプリの約束を守れなかった
+    }
+  }
+
+  // スマホ全体の使用時間の約束を守れたかチェック
+  final totalUsageMs = entries.fold<int>(0, (p, e) => p + e.usageMs);
+  final totalLimitMs = totalScreenLimitMinutes * 60000;
+
+  if (totalUsageMs <= totalLimitMs) {
+    delta += 8; // スマホ全体の約束を守れた
+  }
+
+  return delta;
 }
 
-// Check if a new day has started and update affection if needed
+// 新しい論理日になった場合に好感度を更新する（日付変化チェック付き）。
+// 同じ論理日にすでに更新済みなら何もしない（二重更新防止）。
 Future<void> _checkAndUpdateDailyAffection(
   String characterId,
   List<DailyUsageEntry> entries,
+  int totalScreenLimitMinutes,
 ) async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final today = _getTodayString();
+    final today = await _getLogicalTodayString();
     final lastDate = prefs.getString('last_result_date_$characterId');
 
     // Only update if it's a new day
     if (lastDate != today) {
       // Calculate delta based on today's usage
-      final delta = _calcAffectionDelta(entries);
+      final delta = _calcAffectionDelta(entries, totalScreenLimitMinutes);
 
       // Save the delta for yesterday display
       if (lastDate != null) {
@@ -344,7 +1047,7 @@ Future<void> _checkAndUpdateDailyAffection(
   }
 }
 
-// Load yesterday's affection delta
+// 前日の好感度変動値を読み込む（リザルト表示に使用）。
 Future<int> loadLastAffectionDelta(String characterId) async {
   try {
     final prefs = await SharedPreferences.getInstance();
@@ -355,204 +1058,10 @@ Future<int> loadLastAffectionDelta(String characterId) async {
   }
 }
 
-Future<TimeOfDay?> loadDailyResultNotificationTime() async {
-  try {
-    final prefs = await SharedPreferences.getInstance();
-    final v = prefs.getString('daily_result_time');
-    if (v == null || v.isEmpty) return null;
-    final parts = v.split(':');
-    if (parts.length != 2) return null;
-    final h = int.tryParse(parts[0]);
-    final m = int.tryParse(parts[1]);
-    if (h == null || m == null) return null;
-    return TimeOfDay(hour: h, minute: m);
-  } catch (e) {
-    debugPrint('loadDailyResultNotificationTime error: $e');
-    return null;
-  }
-}
-
-Future<void> scheduleDailyResultNotification(
-  TimeOfDay time, {
-  String? previewText,
-}) async {
-  try {
-    // Ensure notification permission is granted (Android 13+ requires runtime permission)
-    final allowed = await AwesomeNotifications().isNotificationAllowed();
-    if (!allowed) {
-      final req = await AwesomeNotifications().requestPermissionToSendNotifications();
-      if (req != true) {
-        debugPrint('scheduleDailyResultNotification: permission denied');
-        return;
-      }
-    }
-
-    // Resolve local timezone for scheduled notification accuracy
-    String? timeZone;
-    try {
-      timeZone = await AwesomeNotifications().getLocalTimeZoneIdentifier();
-    } catch (e) {
-      debugPrint('getLocalTimeZoneIdentifier error: $e');
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      'daily_result_time',
-      '${time.hour}:${time.minute.toString().padLeft(2, '0')}',
-    );
-
-    // Cancel previous daily schedule to avoid duplicates
-    try {
-      await AwesomeNotifications().cancel(kDailyResultNotificationId);
-    } catch (_) {}
-
-    await AwesomeNotifications().createNotification(
-      content: NotificationContent(
-        id: kDailyResultNotificationId,
-        channelKey: 'usage_channel',
-        title: '今日のリザルトをチェック',
-        body: previewText ?? '1日の振り返りを確認しよう',
-        icon: 'resource://mipmap/ic_launcher',
-        payload: const {'route': 'daily_result'},
-        notificationLayout: NotificationLayout.Default,
-      ),
-      schedule: NotificationCalendar(
-        hour: time.hour,
-        minute: time.minute,
-        second: 0,
-        repeats: true,
-        allowWhileIdle: true,
-        preciseAlarm: true,
-        timeZone: timeZone,
-      ),
-    );
-    debugPrint('Scheduled daily result notification at ${time.hour}:${time.minute.toString().padLeft(2, '0')} tz=$timeZone');
-  } catch (e) {
-    debugPrint('scheduleDailyResultNotification error: $e');
-  }
-}
-
-/// Notification controller: static callbacks required by awesome_notifications
-class NotificationController {
-  @pragma('vm:entry-point')
-  static Future<void> onNotificationCreatedMethod(
-    ReceivedNotification receivedNotification,
-  ) async {
-    // Optional: handle when notification is created
-    debugPrint('Notification created: ${receivedNotification.toMap()}');
-  }
-
-  @pragma('vm:entry-point')
-  static Future<void> onNotificationDisplayedMethod(
-    ReceivedNotification receivedNotification,
-  ) async {
-    // Optional: handle when notification is displayed
-    debugPrint('Notification displayed: ${receivedNotification.toMap()}');
-  }
-
-  @pragma('vm:entry-point')
-  static Future<void> onDismissActionReceivedMethod(
-    ReceivedAction receivedAction,
-  ) async {
-    // Optional: handle dismiss actions
-    debugPrint('Notification dismissed: ${receivedAction.toMap()}');
-  }
-
-  @pragma('vm:entry-point')
-  static Future<void> onActionReceivedMethod(
-    ReceivedAction receivedAction,
-  ) async {
-    try {
-      final Map<String, String> pl = Map<String, String>.from(
-        receivedAction.payload ?? {},
-      );
-      final String? payloadId = pl['characterId'];
-      final String? imageUrl = pl['imageUrl'];
-      final String? appKey = pl['appKey'];
-      final String? route = pl['route'];
-      final int? currentUsage =
-          pl['currentUsageMillis'] != null
-              ? int.tryParse(pl['currentUsageMillis']!)
-              : null;
-
-      // Daily result notification routes straight to the result screen
-      if (pl['route'] == 'daily_result') {
-        navigatorKey.currentState?.push(
-          MaterialPageRoute(builder: (_) => const DailyResultPage()),
-        );
-        return;
-      }
-
-      // Story route: open story view first
-      if (route == 'story') {
-        navigatorKey.currentState?.push(
-          MaterialPageRoute(builder: (_) => const ResultStoryPage()),
-        );
-        return;
-      }
-
-      // If no characterId provided in the notification, fall back to user-selected character
-      String targetId = payloadId ?? 'default';
-      if (payloadId == null || payloadId == 'default') {
-        try {
-          final prefs = await SharedPreferences.getInstance();
-          final saved = prefs.getString('selected_character');
-          if (saved != null && saved.isNotEmpty) targetId = saved;
-        } catch (_) {
-          // ignore errors reading prefs
-        }
-      }
-
-      // Switch to characters tab if possible and navigate to detail
-      (rootScreenKey.currentState as dynamic)?.switchToConversation();
-      // Use navigatorKey to push a new page (may run from background, so null-check)
-      if (appKey != null) {
-        try {
-          final prefs = await SharedPreferences.getInstance();
-          final limit = prefs.getInt('limit_$appKey');
-          final appName = await resolveAppDisplayName(appKey, prefs: prefs);
-          navigatorKey.currentState?.push(
-            MaterialPageRoute(
-              builder:
-                  (_) => ConversationPage(
-                    characterId: targetId,
-                    imageUrl: imageUrl,
-                    overLimitAppName: appName,
-                    overLimitAppKey: appKey,
-                    currentUsageMillis: currentUsage,
-                    limitMinutes: limit,
-                  ),
-            ),
-          );
-        } catch (_) {
-          navigatorKey.currentState?.push(
-            MaterialPageRoute(
-              builder:
-                  (_) => ConversationPage(
-                    characterId: targetId,
-                    imageUrl: imageUrl,
-                  ),
-            ),
-          );
-        }
-      } else {
-        navigatorKey.currentState?.push(
-          MaterialPageRoute(
-            builder:
-                (_) =>
-                    ConversationPage(characterId: targetId, imageUrl: imageUrl),
-          ),
-        );
-      }
-    } catch (e) {
-      debugPrint('onActionReceivedMethod error: $e');
-    }
-  }
-}
-
-// main() の起動前に初期化を呼ぶ（既に main() がある場合は該当箇所に await initNotifications() を追加してください）
+// ユーザーが設定した「デイリーリザルト通知時刻」を読み込む（未設定の場合は null）。
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
   await initNotifications();
   // Bind native EventChannel to Dart stream
   _bindNativeEventChannel();
@@ -564,6 +1073,8 @@ void main() async {
   } catch (e) {
     debugPrint('flutterReady invocation failed: $e');
   }
+  // アクティブなサイクルアプリを custom_apps へ移行（修正前に作成されたサイクル対応）
+  await _migrateCycleAppsToCustomApps();
   // 起動時にカスタムアプリ設定をネイティブへ同期
   try {
     await syncCustomAppsToNative();
@@ -571,14 +1082,36 @@ void main() async {
     debugPrint('initial syncCustomAppsToNative failed: $e');
   }
   runApp(const MyApp());
+
+  // UI 起動後に通知権限をリクエスト（Activity が必要なため runApp 後に実行）
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    try {
+      final allowed = await AwesomeNotifications().isNotificationAllowed();
+      debugPrint('main: notification allowed=$allowed');
+      if (!allowed) {
+        await AwesomeNotifications().requestPermissionToSendNotifications();
+      }
+    } catch (e) {
+      debugPrint('main: notification permission request error: $e');
+    }
+  });
 }
 
+// ═══════════════════════════════════════════════
+// セクション⑬: ネイティブ通信チャネル・使用量オーバーレイ
+// MethodChannel / EventChannel でAndroid側と通信し、
+// 使用制限超過時にFlutter側でダイアログを表示する
+// ═══════════════════════════════════════════════
+
+// Android ↔ Flutter の双方向メソッド呼び出しチャネル
 const platform = MethodChannel('com.example.usage_stats');
+// Android → Flutter へのリアルタイムイベント受信チャネル
 final EventChannel _eventsChannel = EventChannel(
   'com.example.usage_stats/events',
 );
 
-// Single-event stream where each event is a Map<String, dynamic> containing appKey and usageMs
+// Android から受け取った使用量イベントをアプリ内全体で購読できる broadcast ストリーム。
+// イベントは {'appKey': '...', 'usageMs': 1234} の形式。
 final StreamController<Map<String, dynamic>> _usageEventController =
     StreamController.broadcast();
 
@@ -588,25 +1121,60 @@ Stream<Map<String, dynamic>> get usageEventsStream =>
 // フォールバック用: 単発の超過通知は使用しない（オーバーレイシステムに統一）
 
 // --- 警告オーバーレイの集約バッファ ---
+// 短時間に複数アプリが超過した場合にまとめて1回のダイアログで表示するため、
+// バッファに溜めてから 1.5秒後にまとめてフラッシュする（デバウンスパターン）。
 final List<Map<String, dynamic>> _overlayBuffer = [];
 Timer? _overlayBufferTimer;
+// 天野ゆらキャラ専用の叱りボイス再生用プレイヤー
+final AudioPlayer _overlayWarningVoicePlayer = AudioPlayer();
+const String kAmnoOverlayWarningVoiceAsset = 'audio/amno yura/amno叱り.wav';
 
+// 天野ゆらキャラIDかどうかを判定する（IDは日本語・英字表記両対応）。
+bool _isAmanoYuraId(String id) {
+  final lower = id.toLowerCase();
+  return id.contains('天野') ||
+      id.contains('ゆら') ||
+      (lower.contains('amno') && lower.contains('yura'));
+}
+
+// 天野ゆらキャラを使用中の場合に叱りボイスを再生する。
+Future<void> _playOverlayWarningVoiceForCharacter(String id) async {
+  if (!_isAmanoYuraId(id)) return;
+  try {
+    await _overlayWarningVoicePlayer.stop();
+    await _overlayWarningVoicePlayer.play(
+      AssetSource(kAmnoOverlayWarningVoiceAsset),
+    );
+  } catch (e) {
+    debugPrint('play overlay warning voice error: $e');
+  }
+}
+
+// 警告オーバーレイの表示リクエストをバッファに追加し、1.5秒後にまとめて表示する。
+// 複数のアプリが同時に超過した場合に1回のダイアログにまとめることができる。
 void _enqueueOverlay(Map<String, dynamic> item) {
   _overlayBuffer.add(item);
   _overlayBufferTimer?.cancel();
   // 1.5秒で集約して1回だけ表示（近接イベントをまとめる）
-  _overlayBufferTimer = Timer(const Duration(milliseconds: 1500), _flushOverlayBuffer);
+  _overlayBufferTimer = Timer(
+    const Duration(milliseconds: 1500),
+    _flushOverlayBuffer,
+  );
 }
 
-Future<void> _flushOverlayBuffer() async {
+// バッファに溜まった超過アプリ情報をまとめてダイアログ表示する。
+// force: true の場合はデバウンス・クールダウンをバイパスして強制表示（デバッグ用）。
+Future<void> _flushOverlayBuffer({bool force = false}) async {
   try {
     if (navigatorKey.currentContext == null) return;
     // すでに表示中、または直近のデバウンス内ならスキップ
     final now = DateTime.now();
-    if (_isWarningOverlayVisible) return;
-    if (_lastWarningOverlayAt != null &&
-        now.difference(_lastWarningOverlayAt!) < kWarningOverlayDebounce) {
-      return;
+    if (!force) {
+      if (_isWarningOverlayVisible) return;
+      if (_lastWarningOverlayAt != null &&
+          now.difference(_lastWarningOverlayAt!) < kWarningOverlayDebounce) {
+        return;
+      }
     }
 
     final items = List<Map<String, dynamic>>.from(_overlayBuffer);
@@ -633,7 +1201,12 @@ Future<void> _flushOverlayBuffer() async {
     }
     final List<String> names = nameMap.values.toList();
 
+    final selectedCharacterId =
+        prefs.getString('selected_character') ?? 'default';
     final characterImagePath = await _getSelectedCharacterAssetPath(prefs);
+    final overlayLayout = _overlayCharacterLayoutForCharacter(
+      selectedCharacterId,
+    );
     final count = items.length;
     final List<String> nameList = names.toList();
     final String warningMessage;
@@ -655,9 +1228,12 @@ Future<void> _flushOverlayBuffer() async {
 
     _isWarningOverlayVisible = true;
     _lastWarningOverlayAt = DateTime.now();
+    unawaited(_playOverlayWarningVoiceForCharacter(selectedCharacterId));
     YouTubeWarningPage.show(
       navigatorKey.currentContext!,
       characterImagePath: characterImagePath,
+      characterScale: overlayLayout.scale,
+      characterOffset: overlayLayout.offset,
       warningMessage: warningMessage,
       appName: nameList.length == 1 ? nameList.first : null,
       onDismiss: () {
@@ -673,6 +1249,10 @@ Future<void> _flushOverlayBuffer() async {
         if (navigatorKey.currentContext != null) {
           Navigator.of(navigatorKey.currentContext!, rootNavigator: true).pop();
         }
+        unawaited(platform.invokeMethod('bringToForeground'));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          (rootScreenKey.currentState as dynamic).switchToConversation();
+        });
       },
     );
   } catch (e) {
@@ -680,18 +1260,76 @@ Future<void> _flushOverlayBuffer() async {
   }
 }
 
+// 警告ダイアログ内のキャラクター表示レイアウト（拡大率・位置オフセット）を保持するクラス。
+class _OverlayCharacterLayout {
+  final double scale; // キャラクター画像の拡大率
+  final Offset offset; // キャラクター画像の位置調整オフセット
+
+  const _OverlayCharacterLayout({required this.scale, required this.offset});
+}
+
+// キャラクターIDに応じた警告ダイアログ内レイアウトを返す。
+// キャラクターごとに画像サイズや位置が異なるため個別調整している。
+_OverlayCharacterLayout _overlayCharacterLayoutForCharacter(String id) {
+  final lower = id.toLowerCase();
+  if (id.contains('天野') ||
+      id.contains('ゆら') ||
+      (lower.contains('amno') && lower.contains('yura'))) {
+    return const _OverlayCharacterLayout(scale: 1.50, offset: Offset(0, 28));
+  }
+  if (id.contains('飛燕') || lower.contains('hien')) {
+    return const _OverlayCharacterLayout(scale: 1.3, offset: Offset(0, 8));
+  }
+  if (id == '秘書１') {
+    return const _OverlayCharacterLayout(scale: 1.3, offset: Offset(0, 80));
+  }
+  if (id.contains('秘書') || lower.contains('hisyo') || lower.contains('hisho')) {
+    return const _OverlayCharacterLayout(scale: 1.3, offset: Offset(0, 80));
+  }
+  return const _OverlayCharacterLayout(scale: 1.3, offset: Offset.zero);
+}
+
+// デバッグ用: 警告ダイアログを強制表示する（設定画面のデバッグボタンから呼び出す）。
+Future<void> triggerDebugWarningOverlay({
+  String appKey = 'debug_overlay',
+  String appName = 'デバッグ通知',
+}) async {
+  _overlayBuffer.clear();
+  _overlayBufferTimer?.cancel();
+  _overlayBufferTimer = null;
+  _enqueueOverlay({
+    'appKey': appKey,
+    'appName': appName,
+    'currentUsageMillis': 61 * 60 * 1000,
+    'limitMinutes': 60,
+  });
+  await _flushOverlayBuffer(force: true);
+}
+
+// 現在選択中のキャラクターの立ち絵アセットパスを返す。
+// キャラIDの文字列から対応する画像ファイルパスへのマッピング。
 Future<String?> _getSelectedCharacterAssetPath(SharedPreferences prefs) async {
   try {
     final savedChar = prefs.getString('selected_character') ?? 'default';
     final lower = savedChar.toLowerCase();
     if (savedChar.contains('飛燕') || lower.contains('hien')) {
       return 'assets/images/characters/hien.png';
-    } else if (savedChar.contains('琴野') || lower.contains('kotonoha') || savedChar.contains('胡兎')) {
+    } else if (savedChar.contains('琴野') ||
+        lower.contains('kotonoha') ||
+        savedChar.contains('胡兎')) {
       return 'assets/images/characters/kotonoha_koto.png';
-    } else if (savedChar.contains('秘書') || lower.contains('hisyo') || lower.contains('hisho')) {
+    } else if (savedChar == '秘書１') {
+      return 'assets/characters/秘書１/立ち絵/「推しかり」内立ち絵清書1(原寸)_20260510.png';
+    } else if (savedChar.contains('秘書') ||
+        lower.contains('hisyo') ||
+        lower.contains('hisho')) {
       return 'assets/images/characters/hisyo.png';
     } else if (savedChar.contains('星響') || lower.contains('hibiki')) {
       return 'assets/images/characters/hibiki.png';
+    } else if (savedChar.contains('天野') ||
+        savedChar.contains('ゆら') ||
+        (lower.contains('amno') && lower.contains('yura'))) {
+      return 'assets/images/characters/amno yura/amno yur No3.png';
     }
     return null;
   } catch (_) {
@@ -699,12 +1337,53 @@ Future<String?> _getSelectedCharacterAssetPath(SharedPreferences prefs) async {
   }
 }
 
+// スマホ全体の使用時間が設定した上限を超えた場合に通知を表示する。
+// kTotalLimitCheckInterval（5分）以内の連続呼び出しはスキップしてバッテリーを節約する。
+Future<void> _checkAndNotifyTotalScreenLimit() async {
+  try {
+    final now = DateTime.now();
+    if (_lastTotalLimitCheckAt != null &&
+        now.difference(_lastTotalLimitCheckAt!) < kTotalLimitCheckInterval) {
+      return;
+    }
+    _lastTotalLimitCheckAt = now;
+
+    final prefs = await SharedPreferences.getInstance();
+    final limitMinutes = prefs.getInt(kTotalScreenLimitKey);
+    if (limitMinutes == null || limitMinutes <= 0) return;
+
+    final usage = await _fetchUsageSnapshot();
+    if (usage.isEmpty) return;
+
+    final totalUsageMs = usage.values.fold<int>(0, (sum, ms) => sum + ms);
+    final totalLimitMs = limitMinutes * 60000;
+    if (totalUsageMs <= totalLimitMs) return;
+
+    final overMinutes = ((totalUsageMs - totalLimitMs) / 60000).ceil();
+    final payloadId = await loadSelectedCharacterId();
+
+    await showOverLimitNotification(
+      'スマホ全体の使用時間が上限を超えました',
+      '全体使用時間が上限を$overMinutes分超えています',
+      kTotalScreenAppKey,
+      totalUsageMs,
+      payload: payloadId,
+    );
+  } catch (e) {
+    debugPrint('_checkAndNotifyTotalScreenLimit error: $e');
+  }
+}
+
+// Android EventChannel のストリームをDartで受信し始める。
+// 受信したイベントを _usageEventController に流すことで、
+// アプリ内の usageEventsStream を購読するウィジェットに配信する。
 void _bindNativeEventChannel() {
   _eventsChannel.receiveBroadcastStream().listen(
     (dynamic event) {
       try {
         final map = Map<String, dynamic>.from(event as Map);
         _usageEventController.add(map);
+        unawaited(_checkAndNotifyTotalScreenLimit());
         debugPrint('usage event: $map');
       } catch (e) {
         debugPrint('failed to parse usage event: $e');
@@ -716,6 +1395,8 @@ void _bindNativeEventChannel() {
   );
 }
 
+// Android側からのメソッドコール（showWarningOverlay / notificationTapped 等）を処理する。
+// MethodChannel は双方向通信で、ここでは Android → Dart 方向の受信ハンドラを設定する。
 void _bindNativeMethodChannel() {
   // Handle incoming method calls from native (e.g., notification taps, warning overlays)
   platform.setMethodCallHandler((call) async {
@@ -761,7 +1442,9 @@ void _bindNativeMethodChannel() {
 
             // Resolve display name from custom apps when native did not provide one
             String? resolvedName = appName;
-            if ((resolvedName == null || resolvedName.isEmpty) && key != null && key.isNotEmpty) {
+            if ((resolvedName == null || resolvedName.isEmpty) &&
+                key != null &&
+                key.isNotEmpty) {
               try {
                 final prefs = await SharedPreferences.getInstance();
                 resolvedName = await resolveAppDisplayName(key, prefs: prefs);
@@ -805,7 +1488,6 @@ void _bindNativeMethodChannel() {
         );
         final Map args = call.arguments as Map<dynamic, dynamic>;
         final String? characterId = args['characterId'] as String?;
-        final String? imageUrl = args['imageUrl'] as String?;
         final String? appName = args['appName'] as String?;
         final String? appKey = args['appKey'] as String?;
         final int? currentUsage =
@@ -837,43 +1519,50 @@ void _bindNativeMethodChannel() {
           try {
             final prefs = await SharedPreferences.getInstance();
             final resolvedName =
-                appName ?? (appKey != null ? await resolveAppDisplayName(appKey, prefs: prefs) : 'アプリ');
+                appName ??
+                (appKey != null
+                    ? await resolveAppDisplayName(appKey, prefs: prefs)
+                    : 'アプリ');
 
-            // Check if hard mode is enabled
-            final hardModeEnabled =
-                prefs.getBool('flutter.hard_mode_enabled') ?? false;
+            final isDebugOverlayPayload =
+                (appKey?.toLowerCase() == 'debug') ||
+                (resolvedName.toLowerCase() == 'debug');
 
-            if (hardModeEnabled && resolvedName.isNotEmpty && limitMinutes != null) {
-              // ハードモード有効: 警告ページを表示（集約に委譲）
-              debugPrint('Dart: Hard mode enabled, enqueue warning for aggregation');
-              final keyForOverlay = appKey ?? '';
-              final usageForOverlay = currentUsage ?? 0;
-              final limitForOverlay = limitMinutes;
-              _enqueueOverlay({
-                'appKey': keyForOverlay,
-                'appName': resolvedName,
-                'currentUsageMillis': usageForOverlay,
-                'limitMinutes': limitForOverlay,
-              });
-            } else {
-              // 通常モードまたは超過情報なし: 会話ページに遷移
-              debugPrint('Dart: navigating to ConversationPage for $target');
-              // Ensure tab selection (switch to conversation tab)
-              (rootScreenKey.currentState as dynamic)?.switchToConversation();
-              navigatorKey.currentState?.push(
-                MaterialPageRoute(
-                  builder:
-                      (_) => ConversationPage(
-                        characterId: target,
-                        imageUrl: imageUrl,
-                        overLimitAppName: resolvedName,
-                        overLimitAppKey: appKey,
-                        currentUsageMillis: currentUsage,
-                        limitMinutes: limitMinutes,
-                      ),
-                ),
+            if (isDebugOverlayPayload) {
+              debugPrint(
+                'Dart: debug notification payload detected, showing overlay instead of navigation',
               );
+              _enqueueOverlay({
+                'appKey': appKey ?? 'debug_overlay',
+                'appName': resolvedName.isNotEmpty ? resolvedName : 'デバッグ通知',
+                'currentUsageMillis': (currentUsage ?? 61 * 60 * 1000),
+                'limitMinutes':
+                    (limitMinutes != null && limitMinutes > 0)
+                        ? limitMinutes
+                        : 60,
+              });
+              await _flushOverlayBuffer(force: true);
+              return;
             }
+
+            final warningName = resolvedName.isNotEmpty ? resolvedName : 'アプリ';
+            final warningMessage = '$warningNameの設定時間を越えました';
+            final characterPath = await _getSelectedCharacterAssetPath(prefs);
+            final overlayLayout = _overlayCharacterLayoutForCharacter(target);
+
+            debugPrint('Dart: navigating to in-app warning page for $target');
+            navigatorKey.currentState?.push(
+              MaterialPageRoute(
+                builder:
+                    (_) => InAppWarningOverlayPage(
+                      characterImagePath: characterPath,
+                      characterId: target,
+                      characterScale: overlayLayout.scale,
+                      characterOffset: overlayLayout.offset,
+                      warningMessage: warningMessage,
+                    ),
+              ),
+            );
           } catch (e) {
             debugPrint('Dart: doNavigate error: $e');
           }
@@ -901,24 +1590,33 @@ void _bindNativeMethodChannel() {
     else if (call.method == 'notifyOverLimitBatch') {
       try {
         final List<dynamic> items = (call.arguments as List<dynamic>? ?? []);
-        final normalized = items
-            .whereType<Map>()
-            .map((m) => {
-                  'appKey': (m['appKey'] ?? m['id'] ?? '').toString(),
-                  'currentUsageMillis': (m['currentUsageMillis'] is int)
-                      ? m['currentUsageMillis']
-                      : (m['currentUsageMillis'] is double)
-                          ? (m['currentUsageMillis'] as double).toInt()
-                          : int.tryParse('${m['currentUsageMillis'] ?? 0}') ?? 0,
-                  'limitMinutes': (m['limitMinutes'] is int)
-                      ? m['limitMinutes']
-                      : (m['limitMinutes'] is double)
-                          ? (m['limitMinutes'] as double).toInt()
-                          : int.tryParse('${m['limitMinutes'] ?? 0}') ?? 0,
-                })
-            .toList();
+        final normalized =
+            items
+                .whereType<Map>()
+                .map(
+                  (m) => {
+                    'appKey': (m['appKey'] ?? m['id'] ?? '').toString(),
+                    'currentUsageMillis':
+                        (m['currentUsageMillis'] is int)
+                            ? m['currentUsageMillis']
+                            : (m['currentUsageMillis'] is double)
+                            ? (m['currentUsageMillis'] as double).toInt()
+                            : int.tryParse('${m['currentUsageMillis'] ?? 0}') ??
+                                0,
+                    'limitMinutes':
+                        (m['limitMinutes'] is int)
+                            ? m['limitMinutes']
+                            : (m['limitMinutes'] is double)
+                            ? (m['limitMinutes'] as double).toInt()
+                            : int.tryParse('${m['limitMinutes'] ?? 0}') ?? 0,
+                  },
+                )
+                .toList();
         final payloadId = await loadSelectedCharacterId();
-        await showAggregatedOverLimitNotification(normalized, payload: payloadId);
+        await showAggregatedOverLimitNotification(
+          normalized,
+          payload: payloadId,
+        );
       } catch (e) {
         debugPrint('notifyOverLimitBatch handler error: $e');
       }
@@ -926,17 +1624,20 @@ void _bindNativeMethodChannel() {
     // 単発の超過通知（フォールバック集約用）。短時間に複数来た場合はまとめて送る。
     else if (call.method == 'notifyOverLimit') {
       try {
-        final Map<dynamic, dynamic> m = (call.arguments as Map<dynamic, dynamic>? ?? {});
+        final Map<dynamic, dynamic> m =
+            (call.arguments as Map<dynamic, dynamic>? ?? {});
         final item = {
           'appKey': (m['appKey'] ?? m['id'] ?? '').toString(),
-          'currentUsageMillis': (m['currentUsageMillis'] is int)
-              ? m['currentUsageMillis']
-              : (m['currentUsageMillis'] is double)
+          'currentUsageMillis':
+              (m['currentUsageMillis'] is int)
+                  ? m['currentUsageMillis']
+                  : (m['currentUsageMillis'] is double)
                   ? (m['currentUsageMillis'] as double).toInt()
                   : int.tryParse('${m['currentUsageMillis'] ?? 0}') ?? 0,
-          'limitMinutes': (m['limitMinutes'] is int)
-              ? m['limitMinutes']
-              : (m['limitMinutes'] is double)
+          'limitMinutes':
+              (m['limitMinutes'] is int)
+                  ? m['limitMinutes']
+                  : (m['limitMinutes'] is double)
                   ? (m['limitMinutes'] as double).toInt()
                   : int.tryParse('${m['limitMinutes'] ?? 0}') ?? 0,
         };
@@ -948,6 +1649,8 @@ void _bindNativeMethodChannel() {
   });
 }
 
+// WorkManager の定期集計（UsageAggregatorWorker）をスケジュールする。
+// モニタリング開始時に呼び出す。
 Future<bool> schedulePeriodicAggregation() async {
   try {
     final res = await platform.invokeMethod<bool>(
@@ -960,6 +1663,19 @@ Future<bool> schedulePeriodicAggregation() async {
   }
 }
 
+// WorkManager の定期集計をキャンセルする（モニタリング停止時）。
+Future<bool> cancelPeriodicAggregation() async {
+  try {
+    await platform.invokeMethod('cancelPeriodicAggregation');
+    return true;
+  } catch (e) {
+    debugPrint('cancelPeriodicAggregation error: $e');
+    return false;
+  }
+}
+
+// UsageMonitorForegroundService（フォアグラウンドサービス）を起動してリアルタイム監視を開始する。
+// intervalMs: 監視ループの間隔（デフォルト5秒ごとにチェック）。
 Future<bool> startContinuousMonitoring({int intervalMs = 5000}) async {
   try {
     final res = await platform.invokeMethod<bool>('startMonitoring', {
@@ -984,6 +1700,8 @@ Future<bool> stopContinuousMonitoring() async {
   }
 }
 
+// Android の「使用状況へのアクセス」権限設定画面を開く。
+// この権限がないと UsageStatsManager でアプリ使用時間を取得できない。
 Future<bool> requestUsageAccess() async {
   try {
     final res = await platform.invokeMethod<bool>('requestUsageAccess');
@@ -994,6 +1712,7 @@ Future<bool> requestUsageAccess() async {
   }
 }
 
+// フォアグラウンドサービス（UsageMonitorForegroundService）が動作中かを確認する。
 Future<bool> isMonitoringRunning() async {
   try {
     final res = await platform.invokeMethod<bool>('isMonitoringRunning');
@@ -1004,1688 +1723,16 @@ Future<bool> isMonitoringRunning() async {
   }
 }
 
-class AppLimitCard extends StatefulWidget {
-  final String appName;
-  final IconData icon;
-  final int currentUsageMillis;
-  final int minMinutes;
-  final int maxMinutes;
-  final int minutes;
-  final ValueChanged<int> onChanged;
-
-  const AppLimitCard({
-    super.key,
-    required this.appName,
-    required this.icon,
-    required this.currentUsageMillis,
-    required this.minMinutes,
-    required this.maxMinutes,
-    required this.minutes,
-    required this.onChanged,
-  });
-
-  @override
-  State<AppLimitCard> createState() => _AppLimitCardState();
-}
-
-class _AppLimitCardState extends State<AppLimitCard> {
-  double _knobPos = 0.0; // 0..1
-
-  @override
-  void initState() {
-    super.initState();
-    _knobPos =
-        (widget.minutes - widget.minMinutes) /
-        (widget.maxMinutes - widget.minMinutes);
-  }
-
-  void _updateFromDx(Offset localPosition, double width) {
-    double nx = (localPosition.dx / width).clamp(0.0, 1.0);
-    setState(() {
-      _knobPos = nx;
-      final raw =
-          widget.minMinutes +
-          (_knobPos * (widget.maxMinutes - widget.minMinutes));
-      final minutes =
-          (((raw / 10).round()) * 10)
-              .clamp(widget.minMinutes, widget.maxMinutes)
-              .toInt();
-      widget.onChanged(minutes);
-    });
-  }
-
-  @override
-  void didUpdateWidget(covariant AppLimitCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _knobPos =
-        (widget.minutes - widget.minMinutes) /
-        (widget.maxMinutes - widget.minMinutes);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    String formatMillis(int ms) {
-      final minutes = ms ~/ 60000;
-      final seconds = (ms % 60000) ~/ 1000;
-      return '$minutes分$seconds秒';
-    }
-
-    return Card(
-      color: kCardColor,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      elevation: 2,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(widget.icon, size: 28, color: kPrimaryColor),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    widget.appName,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                ),
-                Text(
-                  '${widget.currentUsageMillis ~/ 60000}分',
-                  style: const TextStyle(color: Colors.black54),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    formatMillis(widget.currentUsageMillis),
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '残り ${formatMillis((widget.minutes * 60 * 1000 - widget.currentUsageMillis).clamp(0, widget.minutes * 60 * 1000))}',
-                    style: const TextStyle(color: Colors.black54),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final width = constraints.maxWidth;
-                final knobX = _knobPos * width;
-                return GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onPanDown: (e) => _updateFromDx(e.localPosition, width),
-                  onPanUpdate: (e) => _updateFromDx(e.localPosition, width),
-                  child: Stack(
-                    alignment: Alignment.centerLeft,
-                    children: [
-                      Container(
-                        height: 10,
-                        width: double.infinity,
-                        decoration: BoxDecoration(
-                          color: kTrackColor,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                      ),
-                      FractionallySizedBox(
-                        widthFactor: _knobPos,
-                        child: Container(
-                          height: 10,
-                          decoration: BoxDecoration(
-                            color: kAccentColor,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                        ),
-                      ),
-                      Positioned(
-                        left: (knobX - 12).clamp(0.0, width - 24),
-                        child: Container(
-                          width: 24,
-                          height: 24,
-                          decoration: BoxDecoration(
-                            color: kPrimaryColor,
-                            shape: BoxShape.circle,
-                            border: Border.all(color: Colors.black12),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black12,
-                                blurRadius: 6,
-                                offset: Offset(0, 3),
-                              ),
-                            ],
-                          ),
-                          child: const Center(
-                            child: Icon(
-                              Icons.drag_handle,
-                              size: 12,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text('制限: ${widget.minutes} 分'),
-                Text(
-                  '${widget.minMinutes}分 - ${widget.maxMinutes}分',
-                  style: const TextStyle(color: Colors.black45),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DailyAppMeta {
-  final String id;
-  final String name;
-  final IconData icon;
-  final int defaultLimitMinutes;
-  const _DailyAppMeta({
-    required this.id,
-    required this.name,
-    required this.icon,
-    required this.defaultLimitMinutes,
-  });
-}
-
-class DailyUsageEntry {
-  // ignore: library_private_types_in_public_api
-  final _DailyAppMeta meta;
-  final int usageMs;
-  final int limitMinutes;
-
-  const DailyUsageEntry({
-    required this.meta,
-    required this.usageMs,
-    required this.limitMinutes,
-  });
-
-  double get progress =>
-      limitMinutes == 0 ? 0 : (usageMs / (limitMinutes * 60000)).clamp(0, 2.0);
-  Duration get usageDuration => Duration(milliseconds: usageMs);
-}
-
-const List<_DailyAppMeta> _kDailyApps = [
-  _DailyAppMeta(
-    id: 'youtube',
-    name: 'YouTube',
-    icon: Icons.play_circle_fill,
-    defaultLimitMinutes: 180,
-  ),
-  _DailyAppMeta(
-    id: 'instagram',
-    name: 'Instagram',
-    icon: Icons.camera_alt,
-    defaultLimitMinutes: 60,
-  ),
-  _DailyAppMeta(
-    id: 'twitter',
-    name: 'Twitter',
-    icon: Icons.chat_bubble_outline,
-    defaultLimitMinutes: 60,
-  ),
-  _DailyAppMeta(
-    id: 'tiktok',
-    name: 'TikTok',
-    icon: Icons.music_note,
-    defaultLimitMinutes: 60,
-  ),
-];
-
-Future<Map<String, int>> _fetchUsageSnapshot() async {
-  try {
-    final dynamic map = await platform.invokeMethod(
-      'getLastRecordedUsageTimes',
-    );
-    if (map is Map) {
-      return Map<String, int>.fromEntries(
-        map.entries.map(
-          (e) => MapEntry(
-            e.key.toString(),
-            (e.value is int)
-                ? e.value as int
-                : int.tryParse(e.value.toString()) ?? 0,
-          ),
-        ),
-      );
-    }
-    final dynamic val = await platform.invokeMethod('getLastRecordedUsageTime');
-    if (val is int) {
-      return {'youtube': val};
-    }
-  } catch (e) {
-    debugPrint('fetchUsageSnapshot error: $e');
-  }
-  return {};
-}
-
-Future<List<_DailyAppMeta>> _loadCustomApps(SharedPreferences prefs) async {
-  final list = prefs.getStringList('custom_apps') ?? [];
-  final result = <_DailyAppMeta>[];
-  for (final s in list) {
-    try {
-      final map = json.decode(s) as Map<String, dynamic>;
-      // ID はパッケージ名を想定。古い保存形式でも id を使用。
-      final String id = (map['id'] ?? map['package'] ?? '').toString();
-      final String name = (map['name'] ?? id).toString();
-      result.add(_DailyAppMeta(
-        id: id,
-        name: name,
-        icon: Icons.apps,
-        defaultLimitMinutes: (map['limit'] as int?) ?? 60,
-      ));
-    } catch (e) {
-      debugPrint('loadCustomApps decode error: $e');
-    }
-  }
-  return result;
-}
-
-// ネイティブ側へカスタムアプリ一覧を同期（setCustomApps 実装がある場合）
-Future<void> syncCustomAppsToNative() async {
-  try {
-    final prefs = await SharedPreferences.getInstance();
-    final list = prefs.getStringList('custom_apps') ?? [];
-    final apps = <Map<String, dynamic>>[];
-    for (final s in list) {
-      try {
-        final map = json.decode(s) as Map<String, dynamic>;
-        final item = <String, dynamic>{
-          'id': map['id'],
-          'name': map['name'],
-          'limit': map['limit'] ?? 60,
-        };
-        if (map.containsKey('package')) item['package'] = map['package'];
-        apps.add(item);
-      } catch (e) {
-        debugPrint('syncCustomAppsToNative decode error: $e');
-      }
-    }
-    await platform.invokeMethod('setCustomApps', {'apps': apps});
-    debugPrint('Synced custom apps to native: ${apps.length} items');
-  } catch (e) {
-    debugPrint('syncCustomAppsToNative error: $e');
-  }
-}
-
-Future<List<DailyUsageEntry>> loadDailyUsageEntries() async {
-  final usage = await _fetchUsageSnapshot();
-  final prefs = await SharedPreferences.getInstance();
-
-  // Load custom apps and combine with default apps
-  final customApps = await _loadCustomApps(prefs);
-  final allApps = [..._kDailyApps, ...customApps];
-
-  return allApps.map((meta) {
-    final limit = prefs.getInt('limit_${meta.id}') ?? meta.defaultLimitMinutes;
-    final ms = usage[meta.id] ?? 0;
-    return DailyUsageEntry(meta: meta, usageMs: ms, limitMinutes: limit);
-  }).toList();
-}
-
-Future<String> resolveAppDisplayName(String appKey, {SharedPreferences? prefs}) async {
-  if (appKey.isEmpty) return 'アプリ';
-  final defaultMeta = _kDailyApps.firstWhere(
-    (m) => m.id == appKey,
-    orElse: () => const _DailyAppMeta(id: '', name: '', icon: Icons.apps, defaultLimitMinutes: 0),
-  );
-  if (defaultMeta.id.isNotEmpty) return defaultMeta.name;
-
-  final p = prefs ?? await SharedPreferences.getInstance();
-  final custom = await _loadCustomApps(p);
-  final found = custom.firstWhere(
-    (m) => m.id == appKey,
-    orElse: () => const _DailyAppMeta(id: '', name: '', icon: Icons.apps, defaultLimitMinutes: 0),
-  );
-  if (found.id.isNotEmpty) return found.name;
-  return appKey;
-}
-
-class DailyResultPage extends StatefulWidget {
-  const DailyResultPage({super.key});
-
-  @override
-  State<DailyResultPage> createState() => _DailyResultPageState();
-}
-
-class _DailyResultPageState extends State<DailyResultPage> {
-  bool _loading = true;
-  List<DailyUsageEntry> _entries = const [];
-  TimeOfDay? _scheduledTime;
-  String _characterId = 'default';
-  int _affection = kAffectionDefault;
-  int _yesterdayDelta = 0;
-  StreamSubscription<Map<String, dynamic>>? _usageSub;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-    _subscribeUsageEvents();
-  }
-
-  void _subscribeUsageEvents() {
-    _usageSub = usageEventsStream.listen((event) async {
-      try {
-        final String? appKey = event['appKey'] as String?;
-        final int? usageMs =
-            (event['usageMs'] is int)
-                ? event['usageMs'] as int
-                : (event['usageMs'] is double
-                    ? (event['usageMs'] as double).toInt()
-                    : null);
-        if (appKey == null || usageMs == null) return;
-        if (!mounted) return;
-
-        // 既存エントリ更新または新規アプリを追加
-        final idx = _entries.indexWhere((e) => e.meta.id == appKey);
-        if (idx != -1) {
-          setState(() {
-            final e = _entries[idx];
-            final updated = DailyUsageEntry(
-              meta: e.meta,
-              usageMs: usageMs,
-              limitMinutes: e.limitMinutes,
-            );
-            final list = List<DailyUsageEntry>.from(_entries);
-            list[idx] = updated;
-            _entries = list;
-          });
-        } else {
-          try {
-            final prefs = await SharedPreferences.getInstance();
-            final resolvedName = await resolveAppDisplayName(appKey, prefs: prefs);
-            final limit = prefs.getInt('limit_$appKey') ?? 60;
-            if (!mounted) return;
-            setState(() {
-              final newEntry = DailyUsageEntry(
-                meta: _DailyAppMeta(
-                  id: appKey,
-                  name: resolvedName,
-                  icon: Icons.apps,
-                  defaultLimitMinutes: limit,
-                ),
-                usageMs: usageMs,
-                limitMinutes: limit,
-              );
-              _entries = [..._entries, newEntry];
-            });
-          } catch (e) {
-            debugPrint('usageEventsStream new app error: $e');
-          }
-        }
-      } catch (e) {
-        debugPrint('usageEventsStream update error: $e');
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _usageSub?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    final entries = await loadDailyUsageEntries();
-    final time = await loadDailyResultNotificationTime();
-    final charId = await loadSelectedCharacterId();
-
-    // Check if it's a new day and update affection accordingly
-    await _checkAndUpdateDailyAffection(charId, entries);
-
-    // Load current affection (after potential update)
-    final affection = await loadAffection(charId);
-
-    // Load yesterday's delta
-    final yesterdayDelta = await loadLastAffectionDelta(charId);
-
-    if (!mounted) return;
-    setState(() {
-      _entries = entries;
-      _scheduledTime = time;
-      _characterId = charId;
-      _affection = affection;
-      _yesterdayDelta = yesterdayDelta;
-      _loading = false;
-    });
-  }
-
-  int get _totalMs => _entries.fold(0, (p, e) => p + e.usageMs);
-
-  String _formatDuration(Duration d) {
-    final h = d.inHours;
-    final m = d.inMinutes.remainder(60);
-    return h > 0 ? '${h}時間${m}分' : '${m}分';
-  }
-
-  Future<void> _pickTime() async {
-    final now = TimeOfDay.now();
-    final initial = _scheduledTime ?? now;
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: initial,
-      builder:
-          (ctx, child) => MediaQuery(
-            data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: true),
-            child: child!,
-          ),
-    );
-    if (picked != null) {
-      await scheduleDailyResultNotification(
-        picked,
-        previewText: '今日の利用時間を振り返りましょう',
-      );
-      if (!mounted) return;
-      setState(() => _scheduledTime = picked);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('毎日のリザルト通知を ${picked.format(context)} に設定しました')),
-      );
-    }
-  }
-
-  Future<void> _sendNow() async {
-    await AwesomeNotifications().createNotification(
-      content: NotificationContent(
-        id: DateTime.now().millisecondsSinceEpoch.remainder(100000),
-        channelKey: 'usage_channel',
-        title: '今日のリザルト',
-        body: '1日の振り返りを確認しよう',
-        icon: 'resource://mipmap/ic_launcher',
-        payload: const {'route': 'daily_result'},
-      ),
-    );
-    if (mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('テスト通知を送信しました')));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body:
-          _loading
-              ? const Center(child: CircularProgressIndicator())
-              : RefreshIndicator(
-                onRefresh: _load,
-                child: ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    GestureDetector(
-                      onTap: () async {
-                        final result = await Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => const ResultStoryPage(),
-                          ),
-                        );
-                        if (result == 'open_total') {
-                          // Show previous detailed total view
-                          if (!mounted) return;
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => WeeklyStatsPage(entries: _entries),
-                            ),
-                          );
-                        }
-                      },
-                      child: Card(
-                        color: Colors.white.withOpacity(0.60),
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text(
-                                '今日の合計',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 16,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                _formatDuration(
-                                  Duration(milliseconds: _totalMs),
-                                ),
-                                style: const TextStyle(
-                                  fontSize: 28,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text('${_entries.length}件のアプリを集計'),
-                              const SizedBox(height: 8),
-                              const Text(
-                                'タップで詳細を表示',
-                                style: TextStyle(
-                                  color: Colors.black45,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Card(
-                      color: Colors.white.withOpacity(0.60),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              '好感度',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 16,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              getCharacterDisplayName(_characterId),
-                              style: const TextStyle(
-                                fontSize: 14,
-                                color: Colors.black54,
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: LinearProgressIndicator(
-                                    value: _affection / kAffectionMax,
-                                    minHeight: 10,
-                                    backgroundColor: kTrackColor,
-                                    valueColor:
-                                        const AlwaysStoppedAnimation<Color>(
-                                          kAccentColor,
-                                        ),
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Text('$_affection'),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Card(
-                      color: Colors.white.withOpacity(0.60),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              '昨日のリザルト',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 16,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              getCharacterDisplayName(_characterId),
-                              style: const TextStyle(
-                                fontSize: 14,
-                                color: Colors.black54,
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: kCardColor,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  const Text(
-                                    '好感度変化',
-                                    style: TextStyle(color: Colors.black54),
-                                  ),
-                                  Text(
-                                    _yesterdayDelta == 0
-                                        ? '変化なし'
-                                        : (_yesterdayDelta > 0
-                                            ? '+$_yesterdayDelta'
-                                            : '$_yesterdayDelta'),
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 16,
-                                      color:
-                                          _yesterdayDelta >= 0
-                                              ? Colors.green
-                                              : kAccentColor,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    ..._entries.map((e) => _DailyUsageCard(entry: e)).toList(),
-                    const SizedBox(height: 12),
-                    Card(
-                      color: Colors.white.withOpacity(0.60),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'リザルト通知の時間',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(height: 8),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  _scheduledTime != null
-                                      ? _scheduledTime!.format(context)
-                                      : '未設定',
-                                ),
-                                TextButton.icon(
-                                  onPressed: _pickTime,
-                                  icon: const Icon(Icons.schedule),
-                                  label: const Text('時間を変更'),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            ElevatedButton.icon(
-                              onPressed: _sendNow,
-                              icon: const Icon(Icons.notifications_active),
-                              label: const Text('今すぐテスト通知'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-    );
-  }
-}
-
-/// 週間統計ページ
-class WeeklyStatsPage extends StatefulWidget {
-  final List<DailyUsageEntry> entries;
-  const WeeklyStatsPage({super.key, required this.entries});
-
-  @override
-  State<WeeklyStatsPage> createState() => _WeeklyStatsPageState();
-}
-
-class _WeeklyStatsPageState extends State<WeeklyStatsPage> {
-  String _formatDuration(Duration d) {
-    final h = d.inHours;
-    final m = d.inMinutes.remainder(60);
-    return h > 0 ? '${h}時間${m}分' : '${m}分';
-  }
-
-  bool _isTimeKept(DailyUsageEntry entry) {
-    return entry.usageMs <= entry.limitMinutes * 60000;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final totalUsageMs = widget.entries.fold<int>(0, (p, e) => p + e.usageMs);
-    final keptCount = widget.entries.where((e) => _isTimeKept(e)).length;
-
-    return Scaffold(
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          // 1週間の統計サマリー
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '1週間の統計',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            '合計利用時間',
-                            style: TextStyle(color: Colors.black54),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _formatDuration(
-                              Duration(milliseconds: totalUsageMs),
-                            ),
-                            style: const TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          const Text(
-                            '時間管理',
-                            style: TextStyle(color: Colors.black54),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '$keptCount/${widget.entries.length}件達成',
-                            style: TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                              color:
-                                  keptCount == widget.entries.length
-                                      ? Colors.green
-                                      : kAccentColor,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-
-          // アプリごとの詳細
-          const Text(
-            'アプリごとの利用状況',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-          ),
-          const SizedBox(height: 12),
-          ...widget.entries.map((entry) {
-            final kept = _isTimeKept(entry);
-            final usage = Duration(milliseconds: entry.usageMs);
-            return Card(
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Expanded(
-                          child: Row(
-                            children: [
-                              CircleAvatar(
-                                backgroundColor: kPrimaryColor,
-                                child: Icon(
-                                  entry.meta.icon,
-                                  color: Colors.white,
-                                  size: 20,
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      entry.meta.name,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      '制限: ${entry.limitMinutes}分',
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        color: Colors.black45,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              kept ? '達成' : 'オーバー',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: kept ? Colors.green : kAccentColor,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '${usage.inMinutes}分使用',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: Colors.black54,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: (entry.usageMs / (entry.limitMinutes * 60000))
-                          .clamp(0.0, 1.0),
-                      minHeight: 6,
-                      backgroundColor: kTrackColor,
-                      valueColor: AlwaysStoppedAnimation<Color>(
-                        kept ? Colors.green : kAccentColor,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }).toList(),
-        ],
-      ),
-    );
-  }
-}
-
-class _DailyUsageCard extends StatelessWidget {
-  final DailyUsageEntry entry;
-  const _DailyUsageCard({required this.entry});
-
-  @override
-  Widget build(BuildContext context) {
-    final used = entry.usageDuration;
-    final limit = Duration(minutes: entry.limitMinutes);
-    final over = used > limit;
-    final percent = entry.progress.clamp(0.0, 1.5);
-
-    return Card(
-      color: Colors.white.withOpacity(0.60),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                CircleAvatar(
-                  backgroundColor: kPrimaryColor,
-                  child: Icon(entry.meta.icon, color: Colors.white),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    entry.meta.name,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                ),
-                Text('${entry.limitMinutes}分'),
-              ],
-            ),
-            const SizedBox(height: 8),
-            LinearProgressIndicator(
-              value: percent > 1.0 ? 1.0 : percent,
-              minHeight: 8,
-              backgroundColor: kTrackColor,
-              valueColor: AlwaysStoppedAnimation<Color>(
-                over ? kAccentColor : kPrimaryColor,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '利用 ${used.inMinutes}分 / 制限 ${entry.limitMinutes}分',
-              style: TextStyle(color: over ? kAccentColor : Colors.black54),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// --- 追加: RootScreen（ボトムナビ） ---
-class RootScreen extends StatefulWidget {
-  const RootScreen({super.key});
-  @override
-  State<RootScreen> createState() => _RootScreenState();
-}
-
-class _RootScreenState extends State<RootScreen> {
-  // 0: ホーム, 1: 会話, 2: 制限設定, 3: キャラ, 4: ストア
-  int _selectedIndex = 0; // ホーム（リザルト）を初期表示
-
-  // HomePage は既存の制限設定 UI（ファイル内で定義済み）を使う
-  late final List<Widget> _pages = <Widget>[
-    const DailyResultPage(),
-    TutorialPage(
-      onOpenSettings: switchToSettings,
-      onOpenCharacters: switchToCharacters,
-    ),
-    const ConversationTab(),
-    SettingsPage(),
-    const PlaceholderCharactersTab(),
-    const PlaceholderStoreTab(),
-  ];
-
-  void _onTap(int index) => setState(() => _selectedIndex = index);
-
-  // 外部から呼べるようにタブ切り替えメソッドを公開
-  void switchToCharacters() {
-    setState(() {
-      _selectedIndex = 4;
-    });
-  }
-
-  // Ensure we can switch to the Conversation tab programmatically
-  void switchToConversation() {
-    setState(() {
-      _selectedIndex = 2;
-    });
-  }
-
-  // チュートリアルから設定画面に移動するメソッド
-  void switchToSettings() {
-    setState(() {
-      _selectedIndex = 3;
-    });
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _checkUsagePermission(),
-    );
-  }
-
-  Future<void> _checkUsagePermission() async {
-    try {
-      final bool has =
-          await platform.invokeMethod<bool>('hasUsagePermission') ?? false;
-      debugPrint('hasUsagePermission: $has');
-      if (!has && mounted) {
-        // show a snackbar so the user immediately notices the missing permission
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('使用履歴アクセスが未許可です。設定を開んでください')),
-        );
-        _promptForUsagePermission();
-      } else if (has && mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('使用履歴アクセスが許可されています')));
-      }
-    } catch (e) {
-      debugPrint('checkUsagePermission error: $e');
-    }
-  }
-
-  void _promptForUsagePermission() {
-    showDialog(
-      context: context,
-      builder:
-          (ctx) => AlertDialog(
-            title: const Text('権限が必要です'),
-            content: const Text('アプリの使用状況アクセス許可が必要です。設定画面を開きますか？'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('あとで'),
-              ),
-              TextButton(
-                onPressed: () async {
-                  Navigator.of(ctx).pop();
-                  await requestUsageAccess();
-                },
-                child: const Text('設定を開く'),
-              ),
-            ],
-          ),
-    );
-  }
-
-  void _showDebugSheet() async {
-    String displayTitle = 'デバッグ通知を送信';
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getString('selected_character');
-      if (saved != null && saved.isNotEmpty)
-        displayTitle = '$savedからメッセージが来ているよ！';
-    } catch (_) {}
-
-    if (!mounted) return;
-
-    showModalBottomSheet(
-      context: context,
-      builder: (ctx) {
-        return SafeArea(
-          child: Wrap(
-            children: [
-              ListTile(
-                leading: const Icon(Icons.notifications_active),
-                title: Text(displayTitle),
-                subtitle: const Text('payload: char_001'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  String payloadId = 'default';
-                  try {
-                    final prefs = await SharedPreferences.getInstance();
-                    final saved = prefs.getString('selected_character');
-                    if (saved != null && saved.isNotEmpty) payloadId = saved;
-                  } catch (_) {}
-
-                  final String displayName = payloadId;
-                  final String body = 'この通知をタップしてメッセージを聞こう';
-                  await showNotification(
-                    '$displayNameからメッセージが来ているよ！',
-                    body,
-                    payload: payloadId,
-                  );
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('デバッグ通知を送信しました')),
-                    );
-                  }
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.open_in_new),
-                title: const Text('キャラクター詳細へ直接遷移'),
-                subtitle: const Text('char_001 を表示'),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  // タブをキャラに切替して詳細ページを push
-                  setState(() => _selectedIndex = 4);
-                  Future.delayed(Duration.zero, () {
-                    navigatorKey.currentState?.push(
-                      MaterialPageRoute(
-                        builder:
-                            (_) => const CharacterDetailPage(
-                              characterId: 'char_001',
-                            ),
-                      ),
-                    );
-                  });
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.lock_open),
-                title: const Text('Usage 権限を要求'),
-                subtitle: const Text('端末の使用状況アクセス許可を開きます'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  final ok = await requestUsageAccess();
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(ok ? '設定画面を開きました' : '設定画面を開けませんでした'),
-                      ),
-                    );
-                  }
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.play_arrow),
-                title: const Text('常時監視を開始'),
-                subtitle: const Text('フォアグラウンドサービスでイベントを受け取ります'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  final ok = await startContinuousMonitoring(intervalMs: 5000);
-                  if (mounted)
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(ok ? '監視を開始しました' : '監視の開始に失敗しました'),
-                      ),
-                    );
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.stop),
-                title: const Text('常時監視を停止'),
-                subtitle: const Text('フォアグラウンドサービスを停止します'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  final ok = await stopContinuousMonitoring();
-                  if (mounted)
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(ok ? '監視を停止しました' : '監視の停止に失敗しました'),
-                      ),
-                    );
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.schedule),
-                title: const Text('15分ごとの集計をスケジュール'),
-                subtitle: const Text('WorkManager を使って 15 分ごとに集計します'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  final ok = await schedulePeriodicAggregation();
-                  if (mounted)
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(ok ? '集計をスケジュールしました' : 'スケジュールに失敗しました'),
-                      ),
-                    );
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.timer),
-                title: const Text('[テスト] 20秒後に会話タブへ遷移'),
-                subtitle: const Text('他のアプリを開いても遷移します'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('20秒後に会話タブへ遷移します（他のアプリを開いてみてください）'),
-                    ),
-                  );
-                  // 20秒後に会話タブへ強制遷移
-                  Timer(const Duration(seconds: 20), () async {
-                    if (mounted) {
-                      try {
-                        // アプリをフォアグラウンドに戻す
-                        await platform
-                            .invokeMethod('bringToForeground')
-                            .catchError((e) {
-                              debugPrint(
-                                'bringToForeground failed (this is normal on first run): $e',
-                              );
-                              return null;
-                            });
-                        switchToConversation();
-                        navigatorKey.currentState?.push(
-                          MaterialPageRoute(
-                            builder:
-                                (_) => const ConversationPage(
-                                  characterId: 'default',
-                                ),
-                          ),
-                        );
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('画面を遷移しました')),
-                        );
-                      } catch (e) {
-                        debugPrint('Test transition error: $e');
-                        // フォアグラウンド処理失敗時も遷移は実行
-                        switchToConversation();
-                        navigatorKey.currentState?.push(
-                          MaterialPageRoute(
-                            builder:
-                                (_) => const ConversationPage(
-                                  characterId: 'default',
-                                ),
-                          ),
-                        );
-                      }
-                    }
-                  });
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.close),
-                title: const Text('閉じる'),
-                onTap: () => Navigator.of(ctx).pop(),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Container(
-        decoration: const BoxDecoration(
-          image: DecorationImage(
-            image: AssetImage('assets/images/characters/osihaikei.png'),
-            fit: BoxFit.cover,
-          ),
-        ),
-        child: SafeArea(
-          child: _selectedIndex >= _pages.length 
-              ? Center(
-                  child: Text('Error: Invalid index $_selectedIndex of ${_pages.length} pages'),
-                )
-              : IndexedStack(index: _selectedIndex, children: _pages),
-        ),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
-        onDestinationSelected: _onTap,
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.home_outlined), label: 'ホーム'),
-          NavigationDestination(
-            icon: Icon(Icons.school_outlined),
-            label: 'チュートリアル',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            label: '会話',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            label: '制限設定',
-          ),
-          NavigationDestination(icon: Icon(Icons.person_outline), label: 'キャラ'),
-          NavigationDestination(
-            icon: Icon(Icons.storefront_outlined),
-            label: 'ストア',
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _showDebugSheet,
-        tooltip: 'デバッグ',
-        child: const Icon(Icons.bug_report),
-      ),
-    );
-  }
-}
-
-/// シンプルなプレースホルダ（必要なら中身を置き換えてください）
-class PlaceholderHomeTab extends StatelessWidget {
-  const PlaceholderHomeTab({super.key});
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: Text(
-          'ホームコンテンツをここに追加します',
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-      ),
-    );
-  }
-}
-
-class PlaceholderCharactersTab extends StatelessWidget {
-  const PlaceholderCharactersTab({super.key});
-
-  static const List<Map<String, String>> _characters = [
-    {'id': '星響', 'name': '星響', 'subtitle': '夜空に憧れる少女ひびき'},
-    {'id': '琴野葉 胡兎', 'name': '琴野葉 胡兎', 'subtitle': '元気いっぱいな女の子'},
-    {'id': '飛燕', 'name': '飛燕', 'subtitle': '推しかりを造りし者'},
-    {'id': '秘書ちゃん', 'name': '秘書ちゃん', 'subtitle': 'クールな秘書'},
-    // 追加キャラをここに入れられます
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: ListView.separated(
-        padding: const EdgeInsets.all(12),
-        itemCount: _characters.length,
-        separatorBuilder: (_, __) => const SizedBox(height: 8),
-        itemBuilder: (context, index) {
-          final char = _characters[index];
-          return Card(
-            child: ListTile(
-              leading: CircleAvatar(
-                // ネットワーク画像が失敗する可能性があるため、頭文字で表示
-                child: Text(char['name']!.substring(0, 1)),
-              ),
-              title: Text(char['name'] ?? ''),
-              subtitle: Text(char['subtitle'] ?? ''),
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder:
-                        (_) => CharacterDetailPage(characterId: char['id']!),
-                  ),
-                );
-              },
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class PlaceholderStoreTab extends StatelessWidget {
-  const PlaceholderStoreTab({super.key});
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: Text(
-          'ストア画面をここに実装します',
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-      ),
-    );
-  }
-}
-
-/// 会話タブ: 簡易な会話一覧を表示し、タップで ConversationPage を開く
-class ConversationTab extends StatelessWidget {
-  const ConversationTab({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: ListView(
-        padding: const EdgeInsets.all(12),
-        children: [
-          Card(
-            color: Colors.white.withOpacity(0.60),
-            child: ListTile(
-              leading: const CircleAvatar(child: Text('胡')),
-              title: const Text('琴野葉 胡兎'),
-              subtitle: const Text(''),
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder:
-                        (_) => const ConversationPage(characterId: '琴野葉 胡兎'),
-                  ),
-                );
-              },
-            ),
-          ),
-          Card(
-            color: Colors.white.withOpacity(0.60),
-            child: ListTile(
-              leading: const CircleAvatar(child: Text('響')),
-              title: const Text('星響'),
-              subtitle: const Text('夜空に憧れる少女ひびき'),
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => const ConversationPage(characterId: '星響'),
-                  ),
-                );
-              },
-            ),
-          ),
-          Card(
-            color: Colors.white.withOpacity(0.60),
-            child: ListTile(
-              leading: const CircleAvatar(child: Text('飛')),
-              title: const Text('飛燕'),
-              subtitle: const Text('風が呼んでいる'),
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => const ConversationPage(characterId: '飛燕'),
-                  ),
-                );
-              },
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// --- 追加: キャラクター詳細ページ（通知で遷移） ---
-class CharacterDetailPage extends StatelessWidget {
-  final String characterId;
-  final String? imageUrl;
-
-  const CharacterDetailPage({
-    super.key,
-    required this.characterId,
-    this.imageUrl,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final resolvedImageUrl =
-        imageUrl ??
-        'https://via.placeholder.com/600x600.png?text=${Uri.encodeComponent("キャラ:$characterId")}';
-    return Scaffold(
-      appBar: AppBar(title: const Text('キャラ詳細')),
-      body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: Builder(
-                builder: (context) {
-                  // Determine if we should show the bundled asset for this character
-                  final img = imageUrl;
-                  final bool isYorugumoId =
-                      characterId == '星響' ||
-                      characterId == 'hibiki' ||
-                      characterId == 'hibiki';
-                  if (isYorugumoId) {
-                    return Image.asset(
-                      'assets/images/characters/hibiki.png',
-                      width: double.infinity,
-                      height: 360,
-                      fit: BoxFit.contain,
-                      errorBuilder:
-                          (context, error, stackTrace) => Container(
-                            width: double.infinity,
-                            height: 360,
-                            color: Colors.grey.shade200,
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image,
-                                size: 64,
-                                color: Colors.black45,
-                              ),
-                            ),
-                          ),
-                    );
-                  }
-
-                  // 新キャラ: 琴野葉 胡兎 のバンドル画像を優先表示
-                  final bool isKotonoha =
-                      characterId == '琴野葉 胡兎' ||
-                      characterId == 'kotonoha_koto' ||
-                      characterId == 'kotonoha-koto';
-                  if (isKotonoha) {
-                    return Image.asset(
-                      'assets/images/characters/kotonoha_koto.png',
-                      width: double.infinity,
-                      height: 360,
-                      fit: BoxFit.contain,
-                      errorBuilder:
-                          (context, error, stackTrace) => Container(
-                            width: double.infinity,
-                            height: 360,
-                            color: Colors.grey.shade200,
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image,
-                                size: 64,
-                                color: Colors.black45,
-                              ),
-                            ),
-                          ),
-                    );
-                  }
-
-                  // 新キャラ: 秘書ちゃん のバンドル画像を優先表示
-                  final bool isHisho =
-                      characterId == '秘書ちゃん' ||
-                      characterId.toLowerCase().contains('hisyo') ||
-                      characterId.toLowerCase().contains('hisho');
-                  if (isHisho) {
-                    return Image.asset(
-                      'assets/images/characters/hisyo.png',
-                      width: double.infinity,
-                      height: 360,
-                      fit: BoxFit.contain,
-                      errorBuilder:
-                          (context, error, stackTrace) => Container(
-                            width: double.infinity,
-                            height: 360,
-                            color: Colors.grey.shade200,
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image,
-                                size: 64,
-                                color: Colors.black45,
-                              ),
-                            ),
-                          ),
-                    );
-                  }
-
-                  // 新キャラ: 飛燕 のバンドル画像を優先表示
-                  final bool isHien =
-                      characterId == '飛燕' ||
-                      characterId.toLowerCase().contains('飛燕') ||
-                      characterId.toLowerCase().contains('hien');
-                  if (isHien) {
-                    return Image.asset(
-                      'assets/images/characters/hien.png',
-                      width: double.infinity,
-                      height: 360,
-                      fit: BoxFit.contain,
-                      errorBuilder:
-                          (context, error, stackTrace) => Container(
-                            width: double.infinity,
-                            height: 360,
-                            color: Colors.grey.shade200,
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image,
-                                size: 64,
-                                color: Colors.black45,
-                              ),
-                            ),
-                          ),
-                    );
-                  }
-
-                  if (img != null && img.startsWith('asset://')) {
-                    final assetPath = img.substring('asset://'.length);
-                    return Image.asset(
-                      assetPath,
-                      width: double.infinity,
-                      height: 360,
-                      fit: BoxFit.contain,
-                      errorBuilder:
-                          (context, error, stackTrace) => Container(
-                            width: double.infinity,
-                            height: 360,
-                            color: Colors.grey.shade200,
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image,
-                                size: 64,
-                                color: Colors.black45,
-                              ),
-                            ),
-                          ),
-                    );
-                  }
-
-                  return Image.network(
-                    resolvedImageUrl,
-                    width: double.infinity,
-                    height: 360,
-                    fit: BoxFit.contain,
-                    // ネットワークや DNS エラーで例外が発生してもクラッシュしないようフォールバックを表示する
-                    errorBuilder: (
-                      BuildContext context,
-                      Object error,
-                      StackTrace? stackTrace,
-                    ) {
-                      // ログとしてエラー内容を出力（デバッグ用）
-                      debugPrint('Image.network error: $error');
-                      return Container(
-                        width: double.infinity,
-                        height: 360,
-                        color: Colors.grey.shade200,
-                        child: const Center(
-                          child: Icon(
-                            Icons.broken_image,
-                            size: 64,
-                            color: Colors.black45,
-                          ),
-                        ),
-                      );
-                    },
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // （注）小さい二次表示は削除しました。メイン画像のみを表示します。
-            Text(
-              'Name : $characterId',
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 12),
-            ElevatedButton(
-              onPressed: () async {
-                try {
-                  final prefs = await SharedPreferences.getInstance();
-                  await prefs.setString('selected_character', characterId);
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('このキャラを既定に設定しました')),
-                    );
-                  }
-                } catch (e) {
-                  debugPrint('prefs error: $e');
-                }
-              },
-              child: const Text('このキャラに設定'),
-            ),
-            const SizedBox(height: 8),
-            ElevatedButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('閉じる'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
+// ═══════════════════════════════════════════════
+// セクション⑭: ウィジェットクラス群
+// ここからはFlutterのUIウィジェット定義
+// ═══════════════════════════════════════════════
+
+// アプリ別使用制限をスライダーで設定するカード型ウィジェット。
+// 現在の使用時間と制限時間を表示し、スライダーで制限分数を変更できる。
+// アプリのメタ情報（ID、表示名、アイコン、デフォルト制限分数）を保持するクラス。
+// デフォルトアプリのパッケージ名（custom_apps 追加対象から除外）
+// アプリのルートウィジェット。テーマと起動画面を設定する。
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
@@ -2695,6 +1742,8 @@ class MyApp extends StatelessWidget {
       title: 'Usage Stats Checker',
       navigatorKey: navigatorKey, // 追加: グローバルナビゲータキーを指定
       theme: ThemeData(
+        //フォント関連の設定をしてる？
+        fontFamily: 'Corporate-Logo-Bold-ver3',
         colorScheme: ColorScheme.fromSeed(
           seedColor: kAccentColor,
           primary: kPrimaryColor,
@@ -2721,293 +1770,7 @@ class MyApp extends StatelessWidget {
         ),
       ),
       // 変更: RootScreen を global key 付きで表示する
-      home: RootScreen(key: rootScreenKey),
+      home: const AuthGate(authenticatedChild: _StartupSplashGate()),
     );
-  }
-}
-
-/// 互換性ラッパー: 既存テストや参照で HomePage を使っている場合に備えた簡易実装。
-/// 実際の「制限設定」画面は pages/settings_page.dart の SettingsPage を使う想定です。
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    // SettingsPage がある前提。もし SettingsPage のコンストラクタが const なら const を付けても可。
-    return SettingsPage();
-  }
-}
-
-/// 簡易会話ページ: 通知からの遷移先として使用
-class ConversationPage extends StatefulWidget {
-  final String characterId;
-  final String? imageUrl;
-  // Over-limit info passed from notification (optional)
-  final String? overLimitAppName;
-  final String? overLimitAppKey;
-  final int? currentUsageMillis;
-  final int? limitMinutes;
-
-  const ConversationPage({
-    super.key,
-    required this.characterId,
-    this.imageUrl,
-    this.overLimitAppName,
-    this.overLimitAppKey,
-    this.currentUsageMillis,
-    this.limitMinutes,
-  });
-
-  @override
-  State<ConversationPage> createState() => _ConversationPageState();
-}
-
-class _ConversationPageState extends State<ConversationPage> {
-  final List<String> _messages = [];
-  // TTS for character voice (used for 飛燕)
-  // Note: flutter_tts package must be added to pubspec.yaml
-  FlutterTts? _flutterTts;
-  bool _hasSpokenOverLimit = false;
-  final AudioPlayer _audioPlayer = AudioPlayer();
-  bool _hasPlayedHienAudio = false;
-
-  Future<Map<String, String?>> _loadSelected() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getString('selected_character');
-      // Prefer the explicit characterId passed to this page. Only fall back to saved default when
-      // the passed characterId is missing or set to the placeholder 'default'.
-      final bool hasExplicit =
-          widget.characterId.isNotEmpty && widget.characterId != 'default';
-      final String display =
-          hasExplicit
-              ? widget.characterId
-              : ((saved != null && saved.isNotEmpty)
-                  ? saved
-                  : widget.characterId);
-      final String? asset = _assetForId(display);
-      return {'name': display, 'asset': asset};
-    } catch (_) {
-      final String display = widget.characterId;
-      return {'name': display, 'asset': _assetForId(display)};
-    }
-  }
-
-  String? _assetForId(String id) {
-    final lower = id.toLowerCase();
-    if (lower.contains('夜雲') ||
-        lower.contains('yorugumo') ||
-        lower.contains('sora')) {
-      return 'assets/images/characters/yorugumo_sora.png';
-    }
-    if (lower.contains('琴野') ||
-        lower.contains('kotonoha') ||
-        lower.contains('胡兎')) {
-      return 'assets/images/characters/kotonoha_koto.png';
-    }
-    if (id.contains('秘書') ||
-        lower.contains('hisyo') ||
-        lower.contains('hisho')) {
-      return 'assets/images/characters/hisyo.png';
-    }
-    if (id == '飛燕' || lower.contains('飛燕') || lower.contains('hien')) {
-      return 'assets/images/characters/hien.png';
-    }
-    return null;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<Map<String, String?>>(
-      future: _loadSelected(),
-      builder: (context, snap) {
-        final data = snap.data;
-        final asset = data != null ? data['asset'] : null;
-        return Scaffold(
-          body: Padding(
-            padding: EdgeInsets.only(
-              top: MediaQuery.of(context).size.height * 0.05,
-            ),
-            child: Column(
-              children: [
-                // If over-limit info is present, show a character-specific banner
-                if (widget.overLimitAppName != null &&
-                    widget.limitMinutes != null)
-                  Padding(
-                    padding: const EdgeInsets.all(8.0),
-                    child: Card(
-                      color: Colors.yellow.shade100,
-                      child: Padding(
-                        padding: const EdgeInsets.all(12.0),
-                        child: Builder(
-                          builder: (context) {
-                            final msg = _overLimitMessage(
-                              widget.characterId,
-                              widget.overLimitAppName!,
-                              widget.overLimitAppKey,
-                              widget.currentUsageMillis,
-                              widget.limitMinutes!,
-                            );
-                            // If this is Hien (飛燕) and we haven't played the audio yet, try asset playback first
-                            WidgetsBinding.instance.addPostFrameCallback((
-                              _,
-                            ) async {
-                              final bool isHien =
-                                  (widget.characterId.contains('飛燕') ||
-                                      widget.characterId.toLowerCase().contains(
-                                        'hien',
-                                      ));
-                              if (isHien && !_hasPlayedHienAudio) {
-                                try {
-                                  // Attempt to maximize playback volume from the app side.
-                                  // Note: most audio APIs clamp volume to 0.0..1.0 (device/system max).
-                                  // To get louder than the system maximum you'd need to preprocess the
-                                  // audio file (increase amplitude) or change device volume via native APIs.
-                                  try {
-                                    await _audioPlayer.setVolume(
-                                      1.0,
-                                    ); // max application-side volume
-                                  } catch (e) {
-                                    // ignore if setVolume isn't supported on the platform/version
-                                    debugPrint(
-                                      'setVolume failed or unsupported: $e',
-                                    );
-                                  }
-
-                                  // Asset path registered in pubspec: assets/audio/hien_over_limit.wav
-                                  await _audioPlayer.play(
-                                    AssetSource('audio/hien_over_limit.wav'),
-                                  );
-                                  _hasPlayedHienAudio = true;
-                                } catch (e) {
-                                  debugPrint(
-                                    'Audio playback failed, falling back to TTS: $e',
-                                  );
-                                  // Fallback to TTS
-                                  if (!_hasSpokenOverLimit) {
-                                    try {
-                                      _flutterTts ??= FlutterTts();
-                                      await _flutterTts?.setLanguage('ja-JP');
-                                      await _flutterTts?.setSpeechRate(0.9);
-                                      // Make TTS as loud as possible (0.0..1.0)
-                                      try {
-                                        await _flutterTts?.setVolume(1.0);
-                                      } catch (e) {
-                                        debugPrint('TTS setVolume failed: $e');
-                                      }
-                                      await _flutterTts?.speak(msg);
-                                      _hasSpokenOverLimit = true;
-                                    } catch (e) {
-                                      debugPrint('TTS speak error: $e');
-                                    }
-                                  }
-                                }
-                              }
-                            });
-
-                            return Text(
-                              msg,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                  ),
-
-                if (asset != null)
-                  Padding(
-                    padding: const EdgeInsets.all(12.0),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: SizedBox(
-                        width: double.infinity,
-                        height: 260,
-                        child: Center(
-                          child: Image.asset(
-                            asset,
-                            width: double.infinity,
-                            height: 260,
-                            fit: BoxFit.contain,
-                            errorBuilder:
-                                (context, error, stackTrace) => Container(
-                                  width: double.infinity,
-                                  height: 260,
-                                  color: Colors.grey.shade200,
-                                  child: const Center(
-                                    child: Icon(
-                                      Icons.broken_image,
-                                      size: 48,
-                                      color: Colors.black45,
-                                    ),
-                                  ),
-                                ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                Expanded(
-                  child: ListView.builder(
-                    padding: const EdgeInsets.all(12),
-                    itemCount: _messages.length,
-                    itemBuilder: (context, i) {
-                      final m = _messages[i];
-                      return Align(
-                        alignment: Alignment.centerLeft,
-                        child: Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(8.0),
-                            child: Text(m),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  String _overLimitMessage(
-    String characterId,
-    String appName,
-    String? appKey,
-    int? currentUsage,
-    int limitMinutes,
-  ) {
-    // Customize messages per character
-    if (characterId.contains('夜雲') ||
-        characterId.toLowerCase().contains('yorugumo')) {
-      return '$appName の制限が超えているよ。ちょっと休もうか？';
-    }
-    if (characterId.contains('琴野') || characterId.contains('胡兎')) {
-      return '$appName の時間オーバーだよ！今すぐ気をつけてね';
-    }
-    if (characterId.contains('飛燕') ||
-        characterId.toLowerCase().contains('hien')) {
-      return '$appName の制限を超えてるじゃないすかぁ。';
-    }
-    // Default message
-    return '$appName の制限が超えています（上限 $limitMinutes 分）。';
-  }
-
-  @override
-  void dispose() {
-    try {
-      _audioPlayer.stop();
-      _audioPlayer.dispose();
-    } catch (_) {}
-    try {
-      _flutterTts?.stop();
-    } catch (_) {}
-    super.dispose();
   }
 }
